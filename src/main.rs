@@ -264,6 +264,44 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     probe_group: usize,
 
+    /// God voice: a TCP port on 127.0.0.1 where the VM control app (through
+    /// its SSH tunnel) sends the host's voice or music, played to every
+    /// player of every running session. Off when unset.
+    #[arg(long, env = "ERS_GOD_VOICE_PORT")]
+    god_voice_port: Option<u16>,
+
+    /// Match replays: every arena match is written to this folder as a
+    /// `.butter` file (Spark ButterReplays v3) the Demo Viewer opens. Off when unset.
+    #[arg(long, env = "ERS_REPLAY_DIR")]
+    replay_dir: Option<std::path::PathBuf>,
+
+    /// Replay frames a second (1-240).
+    #[arg(long, env = "ERS_REPLAY_HZ", default_value_t = 60)]
+    replay_hz: u32,
+
+    /// Which arena matches are recorded: all, public or private.
+    #[arg(long, env = "ERS_REPLAY_MATCHES", default_value = "all", value_parser = engine::replay::parse_which)]
+    replay_matches: engine::replay::Which,
+
+    /// Matches shorter than this (s) are not kept.
+    #[arg(long, env = "ERS_REPLAY_MIN_SECS", default_value_t = 60)]
+    replay_min_secs: u32,
+
+    /// Replays older than this many days are deleted (0: kept for good).
+    #[arg(long, env = "ERS_REPLAY_KEEP_DAYS", default_value_t = 0)]
+    replay_keep_days: u32,
+
+    /// The replay bot's address: each kept replay is uploaded there, and
+    /// the bot posts it in its Discord channel. Needs `--replay-key`.
+    #[arg(long, env = "ERS_REPLAY_BOT_URL")]
+    replay_bot_url: Option<String>,
+
+    /// This hoster's key from the replay bot (`erk_<id>.<secret>`; the bot
+    /// gives it to the server's owner). Keep it in the environment file,
+    /// not on the command line.
+    #[arg(long, env = "ERS_REPLAY_KEY", hide_env_values = true)]
+    replay_key: Option<String>,
+
     /// Log filter (tracing EnvFilter syntax).
     #[arg(long, env = "ERS_LOG", default_value = "info")]
     log: String,
@@ -598,6 +636,34 @@ async fn main() -> Result<()> {
     *hub.scale_tx.lock() = Some(wake_tx.clone());
     let _ = wake_tx.send(());
     let pool_task = tokio::spawn(pool.clone().run(wake_rx));
+    if let Some(port) = args.god_voice_port {
+        tokio::spawn(engine::god::listen(port));
+    }
+    if let Some(dir) = args.replay_dir.clone() {
+        let upload = match (args.replay_bot_url.as_deref(), args.replay_key.as_deref()) {
+            (Some(url), Some(key)) => match (engine::replay::check_url(url), engine::replay::parse_key(key)) {
+                (Ok(url), Ok((key_id, secret))) => Some(engine::replay::Upload { url, key_id, secret }),
+                (Err(e), _) | (_, Err(e)) => {
+                    tracing::warn!("replays: not uploading: {e}");
+                    None
+                }
+            },
+            (Some(_), None) | (None, Some(_)) => {
+                tracing::warn!("replays: --replay-bot-url and --replay-key go together; not uploading");
+                None
+            }
+            _ => None,
+        };
+        tracing::info!(dir = %dir.display(), hz = args.replay_hz, matches = ?args.replay_matches, min_secs = args.replay_min_secs, keep_days = args.replay_keep_days, upload = upload.is_some(), "replays on");
+        engine::replay::configure(engine::replay::Settings {
+            dir,
+            hz: args.replay_hz,
+            which: args.replay_matches,
+            min_secs: args.replay_min_secs,
+            keep_days: args.replay_keep_days,
+            upload,
+        });
+    }
     if let Some(path) = args.status_file.clone() {
         tokio::spawn(write_status(path));
     }

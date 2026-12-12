@@ -14,6 +14,8 @@ pub mod checks;
 pub mod combat;
 pub mod gear;
 pub mod filter;
+pub mod god;
+pub mod replay;
 pub mod goal;
 pub mod msg;
 pub mod props;
@@ -271,6 +273,7 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, ws: Ws, stop: &mut watch
     let mut tick = tokio::time::interval(Duration::from_millis(10));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut frames = frame_ticks();
+    let mut god = god::subscribe();
     let mut outbox: Vec<pb::Envelope> = Vec::new();
 
     let event = cfg.drive == Drive::Event;
@@ -341,6 +344,15 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, ws: Ws, stop: &mut watch
                     s.flush_reliable();
                     send_udp(socket, s).await;
                     outbox.append(&mut s.fleet_out);
+                }
+            }
+            g = god.recv() => {
+                // Lagged: frames dropped for a busy server; carry on.
+                if let Ok(f) = g
+                    && let Some(s) = session.as_mut()
+                {
+                    s.god_voice(f.slot, &f.opus);
+                    send_udp(socket, s).await;
                 }
             }
             _ = frames.changed(), if frames_on => {

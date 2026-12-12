@@ -3,6 +3,37 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.5.8 (2026-12-12)
+
+### New
+- Match replays. With `--replay-dir`, every arena match is saved as a
+  `.butter` file (Spark ButterReplays v3), which the Demo Viewer and Spark
+  open as they are: heads, bodies, hands, the disc, score, goals, stats,
+  possession and pings, about 170 KB a minute at 60 frames a second.
+  `--replay-hz`, `--replay-matches all|public|private`, `--replay-min-secs`
+  (shorter matches aren't kept) and `--replay-keep-days` (older replays are
+  deleted) set it up.
+- Replays to Discord. With `--replay-bot-url` and the hoster's key in
+  `ERS_REPLAY_KEY`, each kept replay is signed and sent to the Echo-RS
+  replay bot, which checks it and posts it with the score, players, goals
+  and the match's cheat-check flags, under the hoster's Discord name.
+- Launcher: a Replays card on the Settings page (record, which matches,
+  frames a second, shortest kept, delete after, open the folder). "Send to
+  replay bot" opens Discord's Authorise page; once authorised, the
+  launcher gets its key by itself. No key to copy, and it reaches the
+  server only through its environment.
+- God voice (`--god-voice-port`): the VM control app's microphone or music
+  is played to every player of every running session, from every team
+  seat, with players' own voice held back while it plays.
+
+### Cheat checks
+- The speed check now covers arena players too (their bodies didn't reach
+  it before).
+
+### Logging
+- After a goal, clients' disc states that the server holds back while the
+  disc is pinned are logged (the first 60, then every 30th).
+
 ## 0.5.7 (2026-12-11)
 
 ### Fixes

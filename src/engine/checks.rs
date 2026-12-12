@@ -73,7 +73,7 @@ impl Flag {
     #[cfg(test)]
     pub const ALL_FOR_TESTS: [Flag; 6] = Self::ALL;
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Flag::Damage => "impossible damage",
             Flag::FireRate => "fire rate",
@@ -129,7 +129,12 @@ pub struct Checks {
     shots: HashMap<(SocketAddr, u8), VecDeque<Instant>>,
     moves: HashMap<SocketAddr, Moves>,
     counts: HashMap<(SocketAddr, Flag), u32>,
+    /// Every flag since the last `take_flagged` (for the match replay), at
+    /// most `FLAGGED_MAX`.
+    flagged: Vec<(SocketAddr, Flag, String)>,
 }
+
+const FLAGGED_MAX: usize = 500;
 
 impl Checks {
     /// Counts a flag and logs it (the first few, then every `LOG_EVERY`).
@@ -137,11 +142,19 @@ impl Checks {
         if mode() == Mode::Off {
             return;
         }
+        if self.flagged.len() < FLAGGED_MAX {
+            self.flagged.push((who, f, detail.to_string()));
+        }
         let n = self.counts.entry((who, f)).or_default();
         *n += 1;
         if *n <= LOG_FIRST || *n % LOG_EVERY == 0 {
             warn!(player = %who, check = f.name(), count = *n, enforce = mode() == Mode::Enforce, "cheat check: {detail}");
         }
+    }
+
+    /// The flags since the last call: who, what, the detail.
+    pub fn take_flagged(&mut self) -> Vec<(SocketAddr, Flag, String)> {
+        std::mem::take(&mut self.flagged)
     }
 
     pub fn count(&self, who: SocketAddr, f: Flag) -> u32 {

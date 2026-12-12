@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 
+mod replays;
 mod settings;
 mod tray;
 mod update;
@@ -119,6 +120,9 @@ struct Setup {
     /// folded away until opened.
     #[serde(default)]
     configured: bool,
+    /// Match replays (and sending them to the replay bot).
+    #[serde(default)]
+    replays: replays::Replays,
 }
 
 fn dark() -> Theme {
@@ -151,6 +155,7 @@ impl Default for Setup {
             allow_8v8: false,
             theme: Theme::Dark,
             configured: false,
+            replays: replays::Replays::default(),
         }
     }
 }
@@ -311,6 +316,8 @@ struct Launch {
     exe: PathBuf,
     args: Vec<String>,
     log_filter: String,
+    /// The replay bot key: in the server's environment, never its command line.
+    replay_key: Option<String>,
 }
 
 /// What the window and the update steward share. The steward has its own
@@ -362,9 +369,13 @@ impl Shared {
             .current_dir(l.exe.parent().unwrap_or(Path::new(".")))
             .env("NO_COLOR", "1")
             .env("ERS_LOG", &l.log_filter)
+            .env_remove("ERS_REPLAY_KEY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(k) = &l.replay_key {
+            cmd.env("ERS_REPLAY_KEY", k);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -678,6 +689,9 @@ struct App {
     playit_help: bool,
     /// The status file as last read, and when.
     servers: (Option<Instant>, Option<serde_json::Value>),
+    /// The replay bot key this launcher was given, and a link in progress.
+    linked: Option<replays::Linked>,
+    link: replays::LinkState,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -740,6 +754,8 @@ impl App {
             updater,
             playit_help: false,
             servers: (None, None),
+            linked: replays::load_key(),
+            link: Default::default(),
         }
     }
 
@@ -851,6 +867,8 @@ impl App {
         // Any free local port: only the game servers inside the server program use it.
         let hub = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_or(7777, |a| a.port());
         let mut args = self.setup.args(&upstream, hub);
+        args.extend(replays::args(&self.setup.replays, self.linked.as_ref()));
+        let replay_key = (self.setup.replays.on && self.setup.replays.upload).then(|| self.linked.as_ref().map(|l| l.key.clone())).flatten();
         let _ = std::fs::remove_file(status_path());
         args.extend(["--status-file".into(), status_path().display().to_string()]);
         if !self.setup.balance.is_empty() {
@@ -871,7 +889,7 @@ impl App {
         // Debug lines (disc and touch decisions, pings, packet summaries)
         // only when asked for: they cost the server more than anything else.
         let log_filter = std::env::var("ERS_LOG").unwrap_or_else(|_| if self.setup.debug_log { "info,echo_rust_server=debug".into() } else { "info".into() });
-        match self.shared.spawn(&Launch { exe, args, log_filter }, &self.log, &self.ctx) {
+        match self.shared.spawn(&Launch { exe, args, log_filter, replay_key }, &self.log, &self.ctx) {
             Ok(()) => self.status = "Running.".into(),
             Err(e) => self.status = format!("Could not start: {e}"),
         }
@@ -1608,6 +1626,8 @@ impl App {
             });
         });
         ui.add_space(12.0);
+        self.replays_card(ui, live);
+        ui.add_space(12.0);
         card(ui, "Appearance", |ui| {
             let before = self.setup.theme;
             segmented(ui, &mut self.setup.theme, &[(Theme::Dark, "🌙  Dark"), (Theme::Light, "☀  Light")]);
@@ -1618,6 +1638,136 @@ impl App {
         });
         ui.add_space(12.0);
         card(ui, "Updates", |ui| self.update_row(ui, live));
+    }
+
+    /// Settings: match replays, and sending them to the replay bot.
+    fn replays_card(&mut self, ui: &mut egui::Ui, live: bool) {
+        // A link that finished since the last frame.
+        let finished = {
+            let mut l = self.link.lock().expect("link");
+            match &*l {
+                replays::Link::Done(k) => {
+                    let k = k.clone();
+                    *l = replays::Link::Idle;
+                    Some(Ok(k))
+                }
+                replays::Link::Failed(e) => Some(Err(e.clone())),
+                _ => None,
+            }
+        };
+        match finished {
+            Some(Ok(k)) => {
+                self.linked = Some(k);
+                self.setup.replays.upload = true;
+                self.save();
+            }
+            Some(Err(_)) if self.linked.is_none() && self.setup.replays.upload => {
+                self.setup.replays.upload = false;
+                self.save();
+            }
+            _ => {}
+        }
+        let link = self.link.lock().expect("link").clone();
+        card(ui, "Replays", |ui| {
+            let before = self.setup.replays.clone();
+            ui.add_enabled_ui(!live, |ui| {
+                let r = &mut self.setup.replays;
+                ui.checkbox(&mut r.on, RichText::new("Record arena matches").strong());
+                ui.indent("replays-on", |ui| {
+                    hint(ui, "Each match is saved as a .butter file, which opens in the Demo Viewer and Spark: about 170 KB a minute of play.");
+                });
+                if r.on {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Matches");
+                        segmented(ui, &mut r.which, &[(replays::Which::All, "All"), (replays::Which::Public, "Public"), (replays::Which::Private, "Private")]);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Frames a second");
+                        egui::ComboBox::from_id_salt("replay-hz").selected_text(r.hz.to_string()).show_ui(ui, |ui| {
+                            for hz in [30u32, 60, 90, 120] {
+                                ui.selectable_value(&mut r.hz, hz, hz.to_string());
+                            }
+                        });
+                        ui.add_space(12.0);
+                        ui.label("Keep matches over");
+                        ui.add(egui::DragValue::new(&mut r.min_secs).range(0..=3600).suffix(" s"));
+                        ui.add_space(12.0);
+                        ui.label("Delete after");
+                        ui.add(egui::DragValue::new(&mut r.keep_days).range(0..=3650).custom_formatter(|v, _| if v == 0.0 { "never".into() } else { format!("{v} days") }));
+                    });
+                    ui.add_space(6.0);
+                    let was = r.upload;
+                    ui.checkbox(&mut r.upload, RichText::new("Send to replay bot").strong());
+                    ui.indent("replays-bot", |ui| {
+                        hint(ui, "Each kept replay is posted in the Echo-RS Discord with the score, players, goals and cheat-check flags, under your Discord name. Ticking it opens Discord in your browser: click Authorise and you're done.");
+                    });
+                    if r.upload && !was && self.linked.is_none() && !matches!(link, replays::Link::Starting | replays::Link::Waiting { .. }) {
+                        replays::start_link(&self.link, ui.ctx());
+                    }
+                }
+            });
+            let r = &self.setup.replays;
+            if r.on && r.upload {
+                ui.indent("replays-link", |ui| match (&self.linked, &link) {
+                    (_, replays::Link::Starting) => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Opening Discord…");
+                        });
+                    }
+                    (_, replays::Link::Waiting { url }) => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Click Authorise in your browser.");
+                            if ui.small_button("Open it again").clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                *self.link.lock().expect("link") = replays::Link::Idle;
+                            }
+                        });
+                    }
+                    (Some(l), _) => {
+                        let mut unlink = false;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("✔  Linked as {}: posts are under this name", l.user)).color(c_green()));
+                            unlink = ui.add_enabled(!live, egui::Button::new("Unlink").small()).clicked();
+                        });
+                        if unlink {
+                            replays::forget_key();
+                            self.linked = None;
+                            self.setup.replays.upload = false;
+                            self.save();
+                        }
+                    }
+                    (None, _) => {}
+                });
+            }
+            if let replays::Link::Failed(e) = &link {
+                ui.indent("replays-fail", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Not linked: {e}")).color(c_red()));
+                        if ui.small_button("OK").clicked() {
+                            *self.link.lock().expect("link") = replays::Link::Idle;
+                        }
+                    });
+                });
+            }
+            ui.horizontal(|ui| {
+                if ui.button("📁  Open replays folder").clicked() {
+                    let d = replays::dir();
+                    let _ = std::fs::create_dir_all(&d);
+                    let _ = Command::new("explorer").arg(&d).spawn();
+                }
+                if live {
+                    hint(ui, "Changes apply at the next start.");
+                }
+            });
+            if serde_json::to_string(&self.setup.replays).ok() != serde_json::to_string(&before).ok() {
+                self.save();
+            }
+        });
     }
 
     /// Home: start or stop, what is running, the log.

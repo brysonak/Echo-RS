@@ -93,7 +93,7 @@ pub const DEAL_DAMAGE: u64 = h("SR15NetDamageableDealDamage");
 pub const AUTO_TARGET_FIRE: u64 = h("SR15NetAutoTargetFireBullet");
 
 /// Physics objects (bytes 4..8 of a 64-byte `PhysicsSimStateEvent`).
-const BODY_OBJECT: [u8; 4] = [0x8e, 0xc2, 0x1d, 0x00];
+pub(super) const BODY_OBJECT: [u8; 4] = [0x8e, 0xc2, 0x1d, 0x00];
 /// The combat maps' war room targets live in their own space: native answers
 /// a shot on one with `LocallyTrackedDamage` in this space to the shooter only
 /// (Gauss, Dyson and Fission recordings), and with nothing else.
@@ -1790,6 +1790,19 @@ impl Gear {
     }
 
     /// An arena throw faster than the game allows (logged only).
+    /// The cheat check flags since the last call (for the match replay).
+    pub fn take_flagged(&mut self) -> Vec<(SocketAddr, super::checks::Flag, String)> {
+        self.checks.take_flagged()
+    }
+
+    /// An arena player's body record, for the speed check (arena bodies
+    /// don't go through `observe_physics`).
+    pub fn arena_body(&mut self, from: SocketAddr, d: &[u8]) {
+        if d.len() == 64 && d[4..8] == BODY_OBJECT {
+            self.checks.moved(from, transform(d), Instant::now());
+        }
+    }
+
     pub fn flag_throw(&mut self, who: SocketAddr, speed: f32) {
         self.checks.flag(who, super::checks::Flag::ThrowSpeed, &format!("a disc thrown at {speed:.2} m/s (the game's most is 18.95)"));
     }

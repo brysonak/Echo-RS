@@ -72,6 +72,68 @@ static MAX_PER_TEAM_V: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 /// Spawn points each team has in the level: players past them share these.
 const TEAM_SPAWNS: u16 = 5;
 
+/// God voice speaks as a server-made spectator (put at each listener's head)
+/// instead of from the team players' seats. Off: a running game made no
+/// voice source for it, nor for any spectator (2026-12-12; only blue and
+/// orange players get one), so it was never heard. Kept for reference.
+const GOD_AS_SPECTATOR: bool = false;
+/// The god voice spectator leaves this long after its last voice packet.
+/// Players' own voice stays held back this long after god voice's last packet.
+const GOD_HOLD: Duration = Duration::from_millis(300);
+
+/// Whether a player's voice reaches everyone, from their entrant JSON: not
+/// muted by themselves, and their voice channels not narrowed to one team.
+fn heard_by_everyone(entrant: Option<&[u8]>) -> bool {
+    let Some(json) = entrant.and_then(|e| e.get(ENTRANT_HEADER..)) else { return true };
+    let end = json.iter().position(|&b| b == 0).unwrap_or(json.len());
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&json[..end]) else { return true };
+    let voip = &v["voip"];
+    voip["muted"].as_bool() != Some(true) && voip["channelmask"].as_u64().is_none_or(|m| m & 0b11 == 0b11)
+}
+
+/// How long after a goal client disc states are logged.
+const GOAL_WATCH: Duration = Duration::from_secs(15);
+const GOD_IDLE: Duration = Duration::from_secs(3);
+/// Mailbox key of the god voice spectator's state (one per slot).
+const GOD_STATE_KEY: u64 = 0x7000;
+
+/// The spectator god voice speaks as.
+struct GodSpectator {
+    slot: usize,
+    generation: u16,
+    team: u8,
+    /// Its `SNSLobbyEntrantStatev2`, as a joiner's batch restates it.
+    entrant: Vec<u8>,
+    heard: Instant,
+}
+
+/// The god voice entrant's team: spectator, unless `/run/echo/god_team`
+/// holds another (read each time it joins, for trying which team a game
+/// gives a voice source: it gave none to spectators, 2026-12-12).
+fn god_team() -> u8 {
+    std::fs::read_to_string("/run/echo/god_team").ok().and_then(|s| s.trim().parse().ok()).filter(|t| *t <= TEAM_MODERATOR).unwrap_or(TEAM_SPECTATOR)
+}
+
+/// A `SNSLobbyEntrantStatev2` for the god voice spectator, laid out as a
+/// game's own (native capture 2026-11-15): platform u64, account u64, 8
+/// bytes, the id text at 0x18, the name at 0x3c, then [flags u16][slot u16]
+/// [generation u16][ffff] and the entrant JSON.
+fn god_entrant(slot: u16, generation: u16) -> Vec<u8> {
+    let mut h = vec![0u8; ENTRANT_HEADER];
+    h[0..8].copy_from_slice(&4u64.to_le_bytes());
+    h[8..16].copy_from_slice(&1u64.to_le_bytes());
+    let id = b"OVR-ORG|0000000000000001";
+    h[0x18..0x18 + id.len()].copy_from_slice(id);
+    h[0x3c..0x3c + 6].copy_from_slice(b"SERVER");
+    h[0x60..0x62].copy_from_slice(&1u16.to_le_bytes());
+    h[0x62..0x64].copy_from_slice(&slot.to_le_bytes());
+    h[0x64..0x66].copy_from_slice(&generation.to_le_bytes());
+    h[0x66..0x68].copy_from_slice(&[0xff, 0xff]);
+    h.extend_from_slice(br#"{"invr":true,"bodytype":0,"partyid":0,"voip":{"muted":false,"deafened":false,"channelmask":4294967295},"teamname":"","purchasedcombat":true}"#);
+    h.push(0);
+    h
+}
+
 /// Refused or dropped grabs in a row from one player before it is logged.
 const GRABS_REFUSED_LOG: u32 = 3;
 /// How long other players may be refused a disc whose holder has it out of
@@ -179,6 +241,89 @@ enum Stage {
     Joined,
 }
 
+/// A match replay being written: see `tape_frame`.
+struct TapeRec {
+    rec: super::replay::Recorder,
+    /// Rules frames since it began.
+    n: u32,
+    /// The match's latest goal (each frame carries it, as the API does).
+    last_score: Option<super::replay::LastScore>,
+    score: (u32, u32),
+    over_at: Option<Instant>,
+    /// For the post: the match so far.
+    summary: super::replay::Summary,
+}
+
+impl Drop for TapeRec {
+    /// The file and its post get the match as it stands.
+    fn drop(&mut self) {
+        let mut sum = std::mem::take(&mut self.summary);
+        sum.blue = self.score.0;
+        sum.orange = self.score.1;
+        if sum.ended.is_empty() {
+            sum.ended = "the lobby closed".into();
+        }
+        self.rec.set_summary(sum);
+    }
+}
+
+/// How long the replay runs on after the match ends (the awards).
+const TAPE_AFTER_MATCH: Duration = Duration::from_secs(12);
+
+fn peer_name(p: &Peer) -> String {
+    let name = p.entrant_header.as_deref().and_then(|h| h.get(60..96)).map(|n| n.split(|&b| b == 0).next().unwrap_or(&[])).unwrap_or(&[]);
+    String::from_utf8_lossy(name).into_owned()
+}
+
+/// Who a player is in the replay: their account number, or (no account
+/// known) a number from their slot and name, below zero so it never
+/// matches an account. The viewer follows players by it.
+fn replay_id(slot: u16, p: &Peer) -> i64 {
+    if let Some([_, id]) = p.xpid
+        && id != 0
+    {
+        return id as i64;
+    }
+    let h = peer_name(p).bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    -(((h & 0x7fff_ffff_ffff) << 8 | u64::from(slot & 0xff)) as i64) - 1
+}
+
+/// The game's own name for a goal type (its HUD and the backend's GOAL log).
+fn goal_type_name(t: u16, points: u32) -> &'static str {
+    use super::stats::*;
+    match t {
+        GOAL_SLAM_DUNK => "SLAM DUNK",
+        GOAL_INSIDE_SHOT => "INSIDE SHOT",
+        GOAL_LONG_SHOT => "LONG SHOT",
+        GOAL_BOUNCE_SHOT => "BOUNCE SHOT",
+        GOAL_LONG_BOUNCE_SHOT => "LONG BOUNCE SHOT",
+        GOAL_HEADBUTT => "HEADBUTT",
+        GOAL_LONG_HEADBUTT => "LONG HEADBUTT",
+        GOAL_BUMPER_SHOT => "BUMPER SHOT",
+        GOAL_LONG_BUMPER_SHOT => "LONG BUMPER SHOT",
+        GOAL_SELF => "SELF GOAL",
+        _ => if points >= 3 { "LONG SHOT" } else { "INSIDE SHOT" },
+    }
+}
+
+/// Butter's goal type from the game's (long headbutts and bumper shots
+/// have none of their own there).
+fn replay_goal_type(t: u16) -> u8 {
+    use super::replay::goal;
+    use super::stats::*;
+    match t {
+        GOAL_SLAM_DUNK => goal::SLAM_DUNK,
+        GOAL_INSIDE_SHOT => goal::INSIDE_SHOT,
+        GOAL_LONG_SHOT => goal::LONG_SHOT,
+        GOAL_BOUNCE_SHOT => goal::BOUNCE_SHOT,
+        GOAL_LONG_BOUNCE_SHOT => goal::LONG_BOUNCE_SHOT,
+        GOAL_HEADBUTT | GOAL_LONG_HEADBUTT => goal::HEADBUTT,
+        GOAL_BUMPER_SHOT | GOAL_LONG_BUMPER_SHOT => goal::BUMPER_SHOT,
+        GOAL_SELF => goal::SELF_GOAL,
+        _ => 0,
+    }
+}
+
 struct Peer {
     t: Transport,
     stage: Stage,
@@ -190,6 +335,12 @@ struct Peer {
     entrant_id: Uuid,
     session_raw: [u8; 16],
     requested_team: Option<u8>,
+    /// The player's latest state (`SR15NetPlayerStateMsg`): restated as the
+    /// god voice spectator's, to put it at this player's own head.
+    last_state: Option<Vec<u8>>,
+    /// For the match replay: the player's last player state and body record.
+    tape_pose: Option<Vec<u8>>,
+    tape_body: Option<Vec<u8>>,
     /// Disc grabs in a row this player was refused or whose request was
     /// dropped (out of order): logged at 3, to catch a disc only one
     /// player can take.
@@ -310,6 +461,9 @@ impl Peer {
             team: TEAM_BLUE,
             team_slot: 0,
             grabs_refused: 0,
+            last_state: None,
+            tape_pose: None,
+            tape_body: None,
             entrant_id: Uuid::nil(),
             session_raw: [0; 16],
             requested_team: None,
@@ -650,6 +804,10 @@ struct Arena {
     /// Frames left in which the server publishes `holder_state` (owner
     /// none, new count) instead of the pinned disc, right after a goal.
     goal_flight: u32,
+    /// After a goal, until then: every client disc state is logged (the
+    /// disc snapped back and forth after a bumper shot, 2026-12-12, with
+    /// nothing in the logs to say who moved it), and how many so far.
+    goal_watch: Option<(Instant, u32)>,
     goals_armed: bool,
     schedule: Vec<(u64, Act)>,
     min_per_team: usize,
@@ -746,6 +904,7 @@ impl Arena {
             holder_state: None,
             takeover: None,
             goal_flight: 0,
+            goal_watch: None,
             client_resets: None,
             goals_armed: false,
             schedule: Vec::new(),
@@ -1596,6 +1755,20 @@ pub struct Session {
     /// `arena.server_disc` last frame: when the server takes the disc back
     /// (goal, match start, new round, restart) nobody owns it any more.
     server_disc_was: bool,
+    /// God voice: the last voice event's sequence number.
+    god_seq: u16,
+    /// God voice's spectator while it speaks (see `god_voice`).
+    god: Option<GodSpectator>,
+    /// When god voice last spoke: everyone else's voice is held back until
+    /// `GOD_HOLD` after it (see `god_borrowed`).
+    god_spoke: Option<Instant>,
+    /// The match replay being written (`tape`), and the disc state last sent out.
+    tape: Option<TapeRec>,
+    tape_disc: Option<Vec<u8>>,
+    /// Per slot: the last voice sequence number sent out for it, and the
+    /// offset added to its player's own numbers once god voice used it.
+    voice_seq: [Option<u16>; MAX_SLOTS],
+    voice_off: [u16; MAX_SLOTS],
     /// Last touch request seq per (slot, object): each client counts its
     /// requests per object.
     touch_seq: HashMap<(usize, u64), u16>,
@@ -1963,6 +2136,13 @@ impl Session {
             gear,
             props: super::props::Props::new(),
             server_disc_was: false,
+            god_seq: 0,
+            god: None,
+            god_spoke: None,
+            tape: None,
+            tape_disc: None,
+            voice_seq: [None; MAX_SLOTS],
+            voice_off: [0; MAX_SLOTS],
             touch_seq: HashMap::new(),
             parked_loadouts: Vec::new(),
             roster_dirty: false,
@@ -2063,6 +2243,149 @@ impl Session {
             "score": score,
             "players": players,
         })
+    }
+
+    /// God voice (see `god.rs`): one Opus packet to every player, as the
+    /// voice of a spectator the server adds for it (`SERVER`, in a slot
+    /// nobody is in; a game plays no voice for an empty slot, 2026-12-12).
+    /// Each game is told the spectator is at its own player's head (that
+    /// player's own latest state, relabelled), so everyone hears it alike,
+    /// wherever they are. It leaves `GOD_IDLE` after the last packet.
+    pub fn god_voice(&mut self, _slot: u8, opus: &[u8]) {
+        if !GOD_AS_SPECTATOR {
+            self.god_borrowed(opus);
+            return;
+        }
+        if self.god.is_none() {
+            let Some(slot) = (0..MAX_SLOTS).rev().find(|s| self.slot_addr[*s].is_none()) else { return };
+            // A generation of its own, as a joiner gets.
+            let generation = self.slot_gen[slot] % 10;
+            self.slot_gen[slot] = (generation + 1) % 10;
+            let entrant = god_entrant(slot as u16, generation);
+            for a in self.joined() {
+                self.reliable_to(a, ENTRANT_STATE, &entrant);
+            }
+            let team = god_team();
+            self.god = Some(GodSpectator { slot, generation, team, entrant, heard: Instant::now() });
+            let owner = self.owner_state();
+            for a in self.joined() {
+                self.reliable_to(a, OWNER_STATE, &owner);
+            }
+            info!(slot, generation, team, "god voice: spectator SERVER added");
+        }
+        let g = self.god.as_mut().expect("set above");
+        g.heard = Instant::now();
+        let (slot, generation) = (g.slot as u64, g.generation);
+        self.god_seq = self.god_seq.wrapping_add(1);
+        let voice = super::god::voip_payload(slot as u16, generation, self.god_seq, opus);
+        let key = super::god::voip_key(self.god_seq) + (slot + 1) * VOICE_SLOT_STRIDE;
+        for p in self.peers.values_mut() {
+            if p.stage != Stage::Joined {
+                continue;
+            }
+            if let Some(st) = p.last_state.as_ref().filter(|s| s.len() >= 4) {
+                let mut st = st.clone();
+                st[0..2].copy_from_slice(&(slot as u16).to_le_bytes());
+                st[2..4].copy_from_slice(&generation.to_le_bytes());
+                p.t.queue_mailbox(PLAYER_STATE, GOD_STATE_KEY + slot, &st);
+            }
+            p.t.queue_mailbox(VOIP, key, &voice);
+        }
+    }
+
+    /// God voice as every team player's voice at once. A game plays voice
+    /// only from a blue or orange player's voice source, on their avatar
+    /// (read from a running game, 2026-12-12: spectators, and any empty
+    /// seat, have none). So it goes out from every team player's seat, and
+    /// every avatar plays it: heard across the arena. Meanwhile nobody's own
+    /// voice is forwarded (`on_mailbox`, `GOD_HOLD`), and their numbering
+    /// carries on after it afterwards (`voice_renumber`), so their game does
+    /// not skip their next words. A player hears it from the others' seats.
+    fn god_borrowed(&mut self, opus: &[u8]) {
+        let mut seats: Vec<usize> = self
+            .peers
+            .iter()
+            .filter(|(a, p)| {
+                p.stage == Stage::Joined && (p.team == TEAM_BLUE || p.team == TEAM_ORANGE) && !self.is_muted(**a) && heard_by_everyone(p.entrant_latest.as_deref())
+            })
+            .filter_map(|(_, p)| p.slot)
+            .collect();
+        seats.sort_unstable();
+        if seats.is_empty() {
+            debug!("god voice: no team player to speak from");
+            return;
+        }
+        if self.god_spoke.is_none_or(|t| t.elapsed() >= GOD_HOLD) {
+            info!(seats = ?seats, "god voice: speaking from every team player's seat; their own voice held back");
+        }
+        self.god_spoke = Some(Instant::now());
+        let mut out: Vec<(usize, u64, Vec<u8>)> = Vec::with_capacity(seats.len());
+        for &slot in &seats {
+            let Some(p) = self.slot_addr[slot].and_then(|a| self.peers.get(&a)) else { continue };
+            let generation = p.generation.unwrap_or(p.genidx);
+            let seq = self.voice_seq[slot].map_or(0, |s| s.wrapping_add(1));
+            self.voice_seq[slot] = Some(seq);
+            let key = super::god::voip_key(seq) + (slot as u64 + 1) * VOICE_SLOT_STRIDE;
+            out.push((slot, key, super::god::voip_payload(slot as u16, generation, seq, opus)));
+        }
+        for p in self.peers.values_mut() {
+            if p.stage != Stage::Joined {
+                continue;
+            }
+            for (slot, key, voice) in &out {
+                if p.slot != Some(*slot) {
+                    p.t.queue_mailbox(VOIP, *key, voice);
+                }
+            }
+        }
+    }
+
+    /// A player's own voice packet, renumbered to carry on after the god
+    /// voice packets sent from their seat: a game skips a packet numbered
+    /// below the last it played. `None`: unchanged (god voice never used
+    /// this seat). Returns the new number and packet.
+    fn voice_renumber(&mut self, slot: usize, d: &[u8]) -> Option<(u16, Vec<u8>)> {
+        if slot >= MAX_SLOTS || d.len() < 6 {
+            return None;
+        }
+        let own = u16::from_le_bytes([d[4], d[5]]);
+        let Some(last) = self.voice_seq[slot] else {
+            // Not borrowed yet: only the last number is kept.
+            self.voice_seq[slot] = Some(own);
+            return None;
+        };
+        let mut seq = own.wrapping_add(self.voice_off[slot]);
+        // At or behind what went out last (god voice sent from here since):
+        // the offset moves this player's numbers on past it.
+        if seq.wrapping_sub(last) == 0 || seq.wrapping_sub(last) >= 0x8000 {
+            seq = last.wrapping_add(1);
+            self.voice_off[slot] = seq.wrapping_sub(own);
+        }
+        self.voice_seq[slot] = Some(seq);
+        if self.voice_off[slot] == 0 {
+            return None;
+        }
+        let mut r = d.to_vec();
+        r[4..6].copy_from_slice(&seq.to_le_bytes());
+        Some((seq, r))
+    }
+
+    /// The god voice spectator leaves once nothing was sent for `GOD_IDLE`.
+    fn god_expire(&mut self) {
+        let Some(g) = self.god.as_ref().filter(|g| g.heard.elapsed() >= GOD_IDLE) else { return };
+        let slot = g.slot;
+        self.god = None;
+        let mut removed = [0u8; 16];
+        removed[..8].copy_from_slice(&(slot as u64).to_le_bytes());
+        removed[8..].copy_from_slice(&8u64.to_le_bytes());
+        for a in self.joined() {
+            self.reliable_to(a, ENTRANT_REMOVED, &removed);
+        }
+        for p in self.peers.values_mut() {
+            p.last_state = None;
+        }
+        self.roster_dirty = true;
+        info!(slot, "god voice: spectator SERVER left");
     }
 
     pub fn peer_count(&self) -> usize {
@@ -2521,6 +2844,22 @@ impl Session {
         if ty == VOIP && self.is_muted(from) {
             return; // server-muted: nobody hears them
         }
+        if ty == PLAYER_STATE && self.god.is_some() && let Some(p) = self.peers.get_mut(&from) {
+            p.last_state = Some(d.to_vec());
+        }
+        if ty == PHYSICS && self.arena_level {
+            self.gear.arena_body(from, d);
+        }
+        if self.arena_level && super::replay::rate().is_some() && d.len() == 64 && (ty == PLAYER_STATE || (ty == PHYSICS && d[4..8] == super::gear::BODY_OBJECT))
+            && let Some(p) = self.peers.get_mut(&from)
+            && p.slot == Some(usize::from(u16_at(d, 0)))
+        {
+            if ty == PLAYER_STATE {
+                p.tape_pose = Some(d.to_vec());
+            } else {
+                p.tape_body = Some(d.to_vec());
+            }
+        }
         if ty == PLAYER_STATE || ty == PHYSICS {
             if d.len() >= 4 {
                 let (slot, generation) = (u16_at(d, 0), u16_at(d, 2));
@@ -2570,7 +2909,8 @@ impl Session {
                     }
                 }
                 self.observe_disc(from, d);
-                if let Some((owner, ..)) = msg::disc_transform(d) {
+                if let Some((owner, x, y, depth)) = msg::disc_transform(d) {
+                    self.watch_goal_disc(from, owner, [x, y, depth], d);
                     // Native forwards the holder's disc under the holder's own
                     // key, with the reset count (low nibble of [24]) set to the
                     // server's: one more after each grant, so the others snap
@@ -2605,6 +2945,9 @@ impl Session {
                                 }
                             }
                         }
+                        if self.tape.is_some() {
+                            self.tape_disc = Some(f.clone());
+                        }
                         self.arena.holder_state = Some(f);
                     }
                     return;
@@ -2612,7 +2955,17 @@ impl Session {
             }
         }
         if ty == VOIP {
-            let slot = self.peers.get(&from).and_then(|p| p.slot).unwrap_or(0) as u64;
+            let slot = self.peers.get(&from).and_then(|p| p.slot).unwrap_or(0);
+            // While god voice speaks, nobody else is heard.
+            if self.god_spoke.is_some_and(|t| t.elapsed() < GOD_HOLD) {
+                return;
+            }
+            let renumbered = self.voice_renumber(slot, d);
+            let (key, d) = match &renumbered {
+                Some((seq, r)) => (super::god::voip_key(*seq), r.as_slice()),
+                None => (key, d),
+            };
+            let slot = slot as u64;
             let key = key + (slot + 1) * VOICE_SLOT_STRIDE;
             match self.voice_team(from) {
                 Some(team) => {
@@ -2722,7 +3075,8 @@ impl Session {
             warn!(%from, "match over: join refused");
             return;
         }
-        let Some(slot) = (0..MAX_SLOTS).find(|s| self.slot_addr[*s].is_none()) else {
+        let god_slot = self.god.as_ref().map(|g| g.slot);
+        let Some(slot) = (0..MAX_SLOTS).find(|s| self.slot_addr[*s].is_none() && god_slot != Some(*s)) else {
             let mut rej = [0u8; 20];
             rej[16] = 4;
             self.reliable_to(from, JOIN_REJECTED, &rej);
@@ -2739,6 +3093,8 @@ impl Session {
         // (`msg::entrant_hold_var`), and a client reads only its own.
         let genidx = self.slot_gen[slot] % 10;
         self.slot_gen[slot] = (genidx + 1) % 10;
+        self.voice_seq[slot] = None;
+        self.voice_off[slot] = 0;
         let p = self.peers.get_mut(&from).expect("present");
         p.slot = Some(slot);
         p.genidx = genidx;
@@ -2854,7 +3210,8 @@ impl Session {
 
     fn owner_state(&self) -> Vec<u8> {
         let mut by_slot: Vec<serde_json::Value> = Vec::new();
-        let max = self.peers.values().filter(|p| p.stage == Stage::Joined).filter_map(|p| p.slot).max();
+        let god = self.god.as_ref().map(|g| g.slot);
+        let max = self.peers.values().filter(|p| p.stage == Stage::Joined).filter_map(|p| p.slot).chain(god).max();
         if let Some(max) = max {
             by_slot = vec![serde_json::Value::Null; max + 1];
             for p in self.peers.values().filter(|p| p.stage == Stage::Joined) {
@@ -2865,6 +3222,9 @@ impl Session {
                     // none: they appeared in the middle, unteamed).
                     by_slot[s] = serde_json::json!({"team": p.team, "teamslot": p.team_slot % TEAM_SPAWNS});
                 }
+            }
+            if let Some(g) = self.god.as_ref() {
+                by_slot[g.slot] = serde_json::json!({"team": g.team, "teamslot": 0});
             }
         }
         if by_slot.is_empty() {
@@ -2912,6 +3272,7 @@ impl Session {
             .iter()
             .filter(|(a, p)| **a != addr && p.stage == Stage::Joined)
             .filter_map(|(_, p)| Self::batched_entrant_state(p))
+            .chain(self.god.as_ref().map(|g| g.entrant.clone()))
             .collect();
         let Some(p) = self.peers.get_mut(&addr) else { return };
         p.stage = Stage::Joined;
@@ -3663,6 +4024,36 @@ impl Session {
         // state, owner none, the new count, high nibble 0); the pinned one
         // follows ~25 ms later. The spectator HUD's disc speed reads that
         // first state: ours sent the pinned disc at once and it showed 0 m/s.
+        self.arena.goal_watch = Some((Instant::now() + GOAL_WATCH, 0));
+        if self.tape.is_some() {
+            let name = |s: Option<u16>| {
+                s.and_then(|s| self.slot_addr.get(usize::from(s)).copied().flatten()).and_then(|a| self.peers.get(&a)).map(peer_name).unwrap_or_default()
+            };
+            let (scorer, assist) = (name(Some(g.scorer.unwrap_or((self.arena.disc_owner & 0xffff) as u16))), name(g.assister));
+            let clock = self.arena.clock;
+            if let Some(t) = self.tape.as_mut() {
+                t.summary.goals.push(super::replay::GoalLine {
+                    at_s: t.rec.elapsed_s(),
+                    clock,
+                    blue: blue_scored,
+                    kind: goal_type_name(g.goal_type, g.points),
+                    points: g.points,
+                    scorer: scorer.clone(),
+                    assist: assist.clone(),
+                    speed: g.speed,
+                    distance: g.distance,
+                });
+                t.last_score = Some(super::replay::LastScore {
+                    blue: blue_scored,
+                    points: g.points.min(255) as u8,
+                    goal_type: replay_goal_type(g.goal_type),
+                    scorer,
+                    assist,
+                    speed: g.speed,
+                    distance: g.distance,
+                });
+            }
+        }
         self.arena.goal_flight = if self.arena.holder_state.is_some() { (frame_hz() / 40).max(1) as u32 } else { 0 };
         self.arena.disc_live = false;
         self.arena.last_disc = None;
@@ -3698,6 +4089,36 @@ impl Session {
             }
         }
         info!(blue = self.arena.blue, orange = self.arena.red, points = g.points, scorer = owner, assister = ?g.assister, speed = g.speed, distance = g.distance, "goal");
+    }
+
+    /// For `GOAL_WATCH` after a goal: a client's disc state, logged (the
+    /// first 60, then every 30th). None is forwarded while the server pins
+    /// the disc; this shows who still moves it, and under which count.
+    fn watch_goal_disc(&mut self, from: SocketAddr, owner: u16, pos: [i32; 3], d: &[u8]) {
+        let Some((until, n)) = self.arena.goal_watch.as_mut() else { return };
+        if Instant::now() >= *until {
+            self.arena.goal_watch = None;
+            return;
+        }
+        *n += 1;
+        let n = *n;
+        if n <= 60 || n % 30 == 0 {
+            let slot = self.peers.get(&from).and_then(|p| p.slot);
+            info!(
+                n,
+                from_slot = ?slot,
+                owner,
+                pos = ?pos,
+                pinned = ?self.arena.frozen,
+                resets = d[24] & 0xf,
+                server_resets = self.arena.disc_resets & 0xf,
+                high = d[24] >> 4,
+                state = d[25],
+                server_disc = self.arena.server_disc,
+                phase = ?self.arena.phase,
+                "after goal: a client's disc state (not forwarded while pinned)"
+            );
+        }
     }
 
     /// Move the tracker's stat credits onto the players.
@@ -4218,6 +4639,7 @@ impl Session {
     /// Every server frame (`frame_hz()`): server frame message, ping estimates, replication, rules.
     pub fn server_frame(&mut self) {
         self.frame += 1;
+        self.god_expire();
         // Wire frame word for this server frame (also the mailbox key bucket,
         // as native keys by it); `self.frame` stays the rules frame counter.
         let (frame, now_us) = wire_clock();
@@ -4646,6 +5068,7 @@ impl Session {
         while self.rules_done < due {
             self.rules_done += 1;
             self.arena_rules();
+            self.tape_frame();
         }
         self.update_join_lock();
     }
@@ -5047,7 +5470,165 @@ impl Session {
                     p.t.queue_mailbox(PHYSICS, key, &d);
                 }
             }
+            if self.tape.is_some() {
+                self.tape_disc = Some(d.to_vec());
+            }
         }
+    }
+
+    // ── Match replay ───────────────────────────────────────────────────────
+
+    /// Each rules frame: starts the replay when a match begins, writes a
+    /// frame at the replay rate, ends it once the match is over.
+    fn tape_frame(&mut self) {
+        use super::replay;
+        let Some(hz) = replay::rate() else { return };
+        let phase = self.arena.phase;
+        let in_match = matches!(phase, Phase::Launch | Phase::Playing | Phase::Goal | Phase::Over);
+        if self.tape.is_none() {
+            if !in_match || phase == Phase::Over || !replay::records(self.arena.private) {
+                return;
+            }
+            let header = replay::Header {
+                session: self.info.lobby.to_string(),
+                private: self.arena.private,
+                client: "SERVER".into(),
+                ip: [0; 4],
+            };
+            let Some(rec) = replay::Recorder::start(header, &self.info.lobby.to_string()) else { return };
+            info!(lobby = %self.info.lobby, path = %rec.path.display(), hz, "replay: recording the match");
+            let summary = replay::Summary {
+                recorder: format!("echo-rust-server {}", env!("CARGO_PKG_VERSION")),
+                lobby: self.info.lobby.to_string(),
+                map: super::filter::level_name(self.info.level),
+                private: self.arena.private,
+                ..Default::default()
+            };
+            // Flags from before the match are not this match's.
+            self.gear.take_flagged();
+            self.tape = Some(TapeRec { rec, n: 0, last_score: None, score: (self.arena.blue, self.arena.red), over_at: None, summary });
+            // Fresh poses only: nothing from before the match.
+            self.tape_disc = None;
+        }
+        // The match ended (and the awards played), or went back to waiting.
+        let t = self.tape.as_mut().expect("tape");
+        if phase == Phase::Over {
+            if t.over_at.is_none() {
+                t.summary.ended = if self.arena.clock <= 0.0 { "time up".into() } else { "mercy rule".into() };
+            }
+            let at = *t.over_at.get_or_insert(Instant::now());
+            if at.elapsed() > TAPE_AFTER_MATCH {
+                self.tape = None;
+                return;
+            }
+        } else if !in_match {
+            t.summary.ended = "back to waiting (players left)".into();
+            self.tape = None;
+            return;
+        }
+        t.n += 1;
+        let every = (frame_hz() / u64::from(hz)).max(1) as u32;
+        if t.n % every != 0 {
+            return;
+        }
+        let players: Vec<replay::PlayerLine> = self
+            .tape_roster()
+            .into_iter()
+            .map(|(slot, team, p)| replay::PlayerLine { slot, team, name: peer_name(p), stats: std::array::from_fn(|i| p.stats.v[i]) })
+            .collect();
+        // Cheat check flags: for the post.
+        let flagged = self.gear.take_flagged();
+        for (addr, flag, detail) in flagged {
+            let p = self.peers.get(&addr);
+            let slot = p.and_then(|p| p.slot).map(|s| s as u16);
+            let name = p.map(peer_name).unwrap_or_else(|| "a player who left".to_string());
+            let clock = self.arena.clock;
+            let t = self.tape.as_mut().expect("tape");
+            if t.summary.flags.len() < 200 {
+                t.summary.flags.push(replay::FlagLine { at_s: t.rec.elapsed_s(), clock, slot, name, check: flag.name(), detail });
+            }
+        }
+        let t = self.tape.as_mut().expect("tape");
+        t.summary.players = players;
+        t.score = (self.arena.blue, self.arena.red);
+        let last_score = t.last_score.clone();
+        // The disc holder, as the server has it.
+        let holder = (!self.arena.server_disc && self.arena.disc_owner != u32::MAX).then_some((self.arena.disc_owner & 0xffff) as u16);
+        let hz_f = frame_hz() as f32;
+        let mut players = Vec::new();
+        for (slot, team, p) in self.tape_roster() {
+            let Some(body) = p.tape_body.as_deref().and_then(replay::decode_body) else { continue };
+            let pose = p.tape_pose.as_deref().and_then(replay::decode_pose);
+            let (head, body_xf, lhand, rhand) = replay::poses(&body, pose.as_ref());
+            let v = |s: Stat| p.stats.v[s as usize];
+            players.push(replay::PlayerFrame {
+                slot,
+                team: match team {
+                    TEAM_BLUE => 0,
+                    TEAM_ORANGE => 1,
+                    _ => 2,
+                },
+                id: replay_id(slot, p),
+                name: peer_name(p),
+                number: p.jersey.map_or(0, |j| j.min(255) as u8),
+                level: 0,
+                head,
+                body: body_xf,
+                lhand,
+                rhand,
+                vel: body.vel,
+                possession: holder == Some(slot),
+                stunned: false,
+                ping: p.t.rtt_us().map_or(0, |u| (u / 1000).min(9999) as u16),
+                stats: replay::Stats {
+                    assists: v(Stat::Assists),
+                    blocks: v(Stat::Blocks),
+                    catches: v(Stat::Catches),
+                    goals: v(Stat::Goals),
+                    interceptions: v(Stat::Interceptions),
+                    passes: v(Stat::Passes),
+                    points: v(Stat::Points),
+                    saves: v(Stat::Saves),
+                    steals: v(Stat::Steals),
+                    shots_taken: v(Stat::ShotsOnGoal),
+                    possession_s: v(Stat::PossessionTime) as f32 / hz_f,
+                    stuns: v(Stat::Stuns),
+                },
+            });
+        }
+        let disc = self.tape_disc.as_deref().and_then(replay::decode_body).map(|b| replay::Disc { xf: replay::Xf { pos: b.pos, ori: b.ori }, vel: b.vel });
+        let status = match phase {
+            Phase::Waiting | Phase::Countdown => replay::status::PRE_MATCH,
+            Phase::Launch => replay::status::ROUND_START,
+            Phase::Playing if self.arena.overtime => replay::status::SUDDEN_DEATH,
+            Phase::Playing => replay::status::PLAYING,
+            Phase::Goal => replay::status::SCORE,
+            Phase::Over => replay::status::POST_MATCH,
+        };
+        let frame = replay::Frame {
+            status,
+            clock: self.arena.clock,
+            blue: self.arena.blue.min(255) as u8,
+            orange: self.arena.red.min(255) as u8,
+            paused: self.arena.paused,
+            unpausing: !self.arena.paused && self.arena.resume > 0.0,
+            disc,
+            players,
+            last_score,
+        };
+        self.tape.as_mut().expect("tape").rec.frame(frame);
+    }
+
+    /// The match's players and spectators: (slot, team, peer).
+    fn tape_roster(&self) -> Vec<(u16, u8, &Peer)> {
+        let mut v: Vec<(u16, u8, &Peer)> = self
+            .peers
+            .values()
+            .filter(|p| p.stage == Stage::Joined)
+            .filter_map(|p| Some((u16::try_from(p.slot?).ok()?, p.team, p)))
+            .collect();
+        v.sort_by_key(|e| e.0);
+        v
     }
 
     // ── Match stats ────────────────────────────────────────────────────────
@@ -5454,19 +6035,7 @@ impl Session {
     /// 0 - 0. Atlas counts a goal for team 0 (blue) or 1 by its type's points.
     fn goal_log(&self, g: &super::stats::GoalInfo, blue_scored: bool, owner: u16) -> pb::Envelope {
         use super::stats::*;
-        let goal_type = match g.goal_type {
-            GOAL_SLAM_DUNK => "SLAM DUNK",
-            GOAL_INSIDE_SHOT => "INSIDE SHOT",
-            GOAL_LONG_SHOT => "LONG SHOT",
-            GOAL_BOUNCE_SHOT => "BOUNCE SHOT",
-            GOAL_LONG_BOUNCE_SHOT => "LONG BOUNCE SHOT",
-            GOAL_HEADBUTT => "HEADBUTT",
-            GOAL_LONG_HEADBUTT => "LONG HEADBUTT",
-            GOAL_BUMPER_SHOT => "BUMPER SHOT",
-            GOAL_LONG_BUMPER_SHOT => "LONG BUMPER SHOT",
-            GOAL_SELF => "SELF GOAL",
-            _ => if g.points >= 3 { "LONG SHOT" } else { "INSIDE SHOT" },
-        };
+        let goal_type = goal_type_name(g.goal_type, g.points);
         let player = |slot: Option<u16>| {
             slot.and_then(|s| self.slot_addr.get(usize::from(s)).copied().flatten()).and_then(|a| self.peers.get(&a)).map(|p| {
                 let id = p.xpid.map(|[platform, account]| crate::sns::XpId { platform, account }.token()).unwrap_or_default();
@@ -6624,6 +7193,84 @@ mod server_mute_tests {
         assert_eq!(s.peers[&late].team, TEAM_BLUE, "orange full: on blue");
     }
 
+    /// God voice never goes out as a player's voice: a slot someone is in
+    /// gives way to a free one.
+    fn voips(s: &Session, at: SocketAddr) -> Vec<(u64, Vec<u8>)> {
+        s.peers[&at].t.queued_mailbox.iter().filter(|(ty, _, _)| *ty == VOIP).map(|(_, k, d)| (*k, d.clone())).collect()
+    }
+
+    /// God voice goes out from every team player's seat (never a
+    /// spectator's), each player hearing it from the others'.
+    #[test]
+    fn god_voice_speaks_from_every_team_seat() {
+        let (mut s, a) = arena_with(&[(0, TEAM_SPECTATOR), (1, TEAM_BLUE), (2, TEAM_ORANGE)]);
+        s.god_voice(crate::engine::god::SLOT_FREE, &[0x78, 1]);
+        let from = |s: &Session, at| voips(s, at).iter().map(|(_, d)| d[0]).collect::<Vec<_>>();
+        assert_eq!(from(&s, a[0]), [1, 2], "the spectator hears both seats");
+        assert_eq!(from(&s, a[1]), [2]);
+        assert_eq!(from(&s, a[2]), [1]);
+        assert_eq!(voips(&s, a[0])[0].0, 0x1734 + 2 * VOICE_SLOT_STRIDE);
+    }
+
+    /// While god voice speaks nobody else's voice goes out; after it, theirs
+    /// carries on numbered past god voice's, so their game does not skip it.
+    #[test]
+    fn players_are_held_back_then_carry_on_after_god_voice() {
+        let (mut s, a) = arena_with(&[(1, TEAM_BLUE), (2, TEAM_ORANGE)]);
+        s.on_mailbox(a[1], VOIP, 0x1734 + 40, &[2, 0, 0, 0, 40, 0, 0x78]);
+        assert_eq!(voips(&s, a[0])[0].1[4], 40, "untouched before");
+        for i in 0..5 {
+            s.god_voice(crate::engine::god::SLOT_FREE, &[0x78, i]);
+        }
+        let before = voips(&s, a[0]).len();
+        s.on_mailbox(a[1], VOIP, 0x1734 + 41, &[2, 0, 0, 0, 41, 0, 0x78]);
+        assert_eq!(voips(&s, a[0]).len(), before, "held back while god voice speaks");
+        s.god_spoke = Some(Instant::now() - GOD_HOLD);
+        s.on_mailbox(a[1], VOIP, 0x1734 + 42, &[2, 0, 0, 0, 42, 0, 0x78]);
+        let (key, d) = voips(&s, a[0]).last().cloned().unwrap();
+        // 41..45 went out from slot 2 as god voice: theirs goes on at 46.
+        assert_eq!(u16::from_le_bytes([d[4], d[5]]), 46);
+        assert_eq!(key, 0x1734 + 46 + 3 * VOICE_SLOT_STRIDE);
+        s.on_mailbox(a[1], VOIP, 0x1734 + 43, &[2, 0, 0, 0, 43, 0, 0x78]);
+        assert_eq!(voips(&s, a[0]).last().unwrap().1[4], 47, "and on from there");
+    }
+
+    /// God voice speaks as a spectator the server adds in a free slot: the
+    /// players are told of it, get its voice and their own state restated
+    /// as its, a joiner can't take its slot, and it leaves when idle.
+    #[test]
+    fn god_voice_spectator_comes_and_goes() {
+        if !GOD_AS_SPECTATOR {
+            return;
+        }
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        s.god_voice(crate::engine::god::SLOT_FREE, &[0x78, 1]);
+        let g = s.god.as_ref().expect("added");
+        assert_eq!(g.slot, MAX_SLOTS - 1);
+        assert_eq!(&g.entrant[0x3c..0x42], b"SERVER");
+        let owner = String::from_utf8_lossy(&s.owner_state()).to_string();
+        assert!(owner.contains(&format!("{{\"team\":{TEAM_SPECTATOR},\"teamslot\":0}}")), "{owner}");
+        let told = s.peers[&a[0]].t.queued_reliable.iter().filter(|(ty, _)| *ty == ENTRANT_STATE).count();
+        assert_eq!(told, 1, "players are told of the spectator");
+        // A player's own state comes back as the spectator's, at their head.
+        let mut st = [0u8; 64];
+        st[0..2].copy_from_slice(&0u16.to_le_bytes());
+        st[10] = 0x5a;
+        s.on_mailbox(a[0], PLAYER_STATE, 1, &st);
+        s.god_voice(crate::engine::god::SLOT_FREE, &[0x78, 2]);
+        let mine: Vec<&Vec<u8>> = s.peers[&a[0]].t.queued_mailbox.iter().filter(|(ty, _, _)| *ty == PLAYER_STATE).map(|(_, _, d)| d).collect();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(u16::from_le_bytes([mine[0][0], mine[0][1]]) as usize, MAX_SLOTS - 1);
+        assert_eq!(mine[0][10], 0x5a);
+        let voice = &s.peers[&a[1]].t.queued_mailbox.iter().rfind(|(ty, _, _)| *ty == VOIP).unwrap().2;
+        assert_eq!(&voice[0..4], &[(MAX_SLOTS - 1) as u8, 0, 0, 0], "the voice names the spectator (slot, generation)");
+        // Idle: it leaves.
+        s.god.as_mut().unwrap().heard = Instant::now() - GOD_IDLE;
+        s.god_expire();
+        assert!(s.god.is_none());
+        assert!(s.peers[&a[1]].t.queued_reliable.iter().any(|(ty, _)| *ty == ENTRANT_REMOVED));
+    }
+
     /// A loadout of `n` slots, as a client with that many writes it.
     fn loadout_of(n: usize, item: u64) -> Vec<u8> {
         let mut d = vec![0u8; 0x84 + n * 16];
@@ -7680,6 +8327,252 @@ mod server_mute_tests {
         r[0x28] = 1;
         s.on_touch(goalie, &r);
         assert_eq!(s.arena.granted, 1, "the save is granted on arrival");
+    }
+
+    /// A whole fake public match, 2 v 2, run through the server's own rules
+    /// in real time and recorded: players move with real client records
+    /// (player states and bodies from the native capture), blue scores,
+    /// orange shoots and blue's goalie saves, the clock runs out. Checks the
+    /// file as the Demo Viewer reads it, and writes it (plus the frames as
+    /// API JSON) to `TAPE_OUT` when set. About a minute: run with
+    /// `cargo test --release --bin echo-rust-server fake_match -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn fake_match_is_recorded() {
+        use super::super::replay as tape;
+        use std::path::PathBuf;
+        let csv = std::fs::read_to_string("captures/native-2p-20261115/msgs.csv").expect("the native capture");
+        // The capture's client records, per sending slot: (player state, body).
+        let mut streams: [Vec<(Vec<u8>, Vec<u8>)>; 2] = [Vec::new(), Vec::new()];
+        let mut last_state: [Option<Vec<u8>>; 2] = [None, None];
+        for line in csv.lines().skip(1) {
+            let f: Vec<&str> = line.split(',').collect();
+            if f.len() < 8 || f[0] != "c2s" || f[7].len() != 128 {
+                continue;
+            }
+            let d: Vec<u8> = (0..64).map(|i| u8::from_str_radix(&f[7][2 * i..2 * i + 2], 16).unwrap()).collect();
+            let slot = usize::from(u16::from_le_bytes([d[0], d[1]]));
+            if slot > 1 {
+                continue;
+            }
+            if f[4] == "SR15NetPlayerStateMsg" {
+                last_state[slot] = Some(d);
+            } else if f[4] == "SR15NetPhysicsSimStateEvent" && d[4..8] == super::super::gear::BODY_OBJECT
+                && let Some(st) = last_state[slot].take()
+            {
+                streams[slot].push((st, d));
+            }
+        }
+        assert!(streams[0].len() > 2000 && streams[1].len() > 2000, "{} {}", streams[0].len(), streams[1].len());
+
+        // Every real record decodes, and reads as a body in an arena.
+        let mut hands = Vec::new();
+        for (st, body) in streams.iter().flatten() {
+            let b = tape::decode_body(body).expect("body");
+            let p = tape::decode_pose(st).expect("pose");
+            assert!(b.pos[0].abs() < 20.0 && b.pos[1].abs() < 20.0 && b.pos[2].abs() < 80.0, "{b:?}"); // the spawn rooms are at +-77.5 m
+            for q in [b.ori, p.body_ori, p.l_ori, p.r_ori] {
+                let n = q.iter().map(|c| c * c).sum::<f32>().sqrt();
+                assert!((n - 1.0).abs() < 0.01, "unit rotation: {q:?}");
+            }
+            for o in [p.l_off, p.r_off] {
+                hands.push(o.iter().map(|c| c * c).sum::<f32>().sqrt());
+            }
+        }
+        // Within reach of the head (a few frames of an untracked controller
+        // read 2.1 m: what the game sent, kept as it is).
+        hands.sort_by(f32::total_cmp);
+        let median = hands[hands.len() / 2];
+        assert!((0.3..0.8).contains(&median), "median hand from the head: {median}");
+
+        let _ = tracing_subscriber::fmt().with_env_filter("echo_rust_server::engine=debug").with_test_writer().try_init();
+        let dir = std::env::var("TAPE_OUT").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir().join("fake-match-tape"));
+        tape::configure(tape::test_settings(dir.clone()));
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_BLUE), (2, TEAM_ORANGE), (3, TEAM_ORANGE)]);
+        for (i, name) in ["BlueStriker", "BlueGoalie", "OrangeStriker", "OrangeGoalie"].iter().enumerate() {
+            let p = s.peers.get_mut(&a[i]).unwrap();
+            p.generation = Some(0);
+            p.t.set_rtt_for_test(30_000 + 10_000 * i as u32);
+            let mut h = vec![0u8; 96];
+            h[60..60 + name.len()].copy_from_slice(name.as_bytes());
+            p.entrant_header = Some(h);
+        }
+        let hz = 90u32;
+        let start = Instant::now();
+        let mut stamp = 1_000_000u32;
+        let mut seqs = [0u16; 4];
+        let mut plays = 0; // times play (re)started
+        let mut play_at = None::<Instant>;
+        let mut was_playing = false;
+        let mut disc = [0f32; 3];
+        let mut holder: Option<usize> = None;
+        let mut vel = [0f32; 3];
+        let mut over_at = None::<Instant>;
+        let mut k = 0usize;
+        let mut rec_path = None::<PathBuf>;
+        let path = loop {
+            if let Some(t) = s.tape.as_ref() {
+                rec_path = Some(t.rec.path.clone());
+            }
+            assert!(start.elapsed() < Duration::from_secs(120), "the match ran too long: phase {:?}", s.arena.phase);
+            k += 1;
+            // Each player's real client records, in order.
+            for (i, addr) in a.iter().enumerate() {
+                let stream = &streams[i % 2];
+                let (st, body) = &stream[(k + 700 * (i / 2)) % stream.len()];
+                for (ty, rec) in [(PLAYER_STATE, st), (PHYSICS, body)] {
+                    let mut d = rec.clone();
+                    d[0..2].copy_from_slice(&(i as u16).to_le_bytes());
+                    d[2..4].copy_from_slice(&0u16.to_le_bytes());
+                    s.on_mailbox(*addr, ty, 7, &d);
+                }
+            }
+            let playing = s.arena.phase == Phase::Playing;
+            if playing && !was_playing {
+                plays += 1;
+                play_at = Some(Instant::now());
+                disc = [0.0; 3];
+                holder = None;
+            }
+            was_playing = playing;
+            if playing && let Some(t0) = play_at {
+                let t = t0.elapsed().as_secs_f32();
+                let dt = 1.0 / hz as f32;
+                let grab = |s: &mut Session, who: usize, seqs: &mut [u16; 4], exclusive: bool, believed: u32| {
+                    seqs[who] += 1;
+                    let seq = &seqs[who];
+                    let mut r = [0u8; 0x30];
+                    r[0..4].copy_from_slice(&msg::DISC_OBJECT_ID.to_le_bytes());
+                    r[4..6].copy_from_slice(&seq.to_le_bytes());
+                    r[8..12].copy_from_slice(&(who as u32).to_le_bytes());
+                    r[0x0c..0x10].copy_from_slice(&(who as u32).to_le_bytes());
+                    r[0x10..0x14].copy_from_slice(&believed.to_le_bytes());
+                    r[0x28] = u8::from(exclusive);
+                    s.on_touch(a[who], &r);
+                };
+                // Play 1: blue's striker takes it and scores in orange's goal.
+                // Play 2: orange's striker shoots at blue's goal; blue's goalie
+                // saves it and clears; then the clock runs out.
+                let (striker, aim) = if plays == 1 { (0usize, 1.0f32) } else { (2, -1.0) };
+                if holder.is_none() && t > 0.5 && vel == [0.0; 3] {
+                    grab(&mut s, striker, &mut seqs, true, u32::MAX);
+                    holder = Some(striker);
+                }
+                if holder == Some(striker) && t > 1.5 && vel == [0.0; 3] {
+                    grab(&mut s, striker, &mut seqs, false, striker as u32);
+                    vel = [0.2, 0.1, 14.0 * aim];
+                }
+                if plays >= 2 && holder == Some(2) && disc[2] < -32.0 {
+                    // The save, then a clear back up the arena.
+                    grab(&mut s, 1, &mut seqs, true, 2);
+                    holder = Some(1);
+                    vel = [0.0; 3];
+                }
+                if holder == Some(1) && t > 6.0 && vel == [0.0; 3] {
+                    grab(&mut s, 1, &mut seqs, false, 1);
+                    vel = [0.0, 1.0, 12.0];
+                    s.arena.clock = s.arena.clock.min(3.0);
+                }
+                for i in 0..3 {
+                    disc[i] += vel[i] * dt;
+                }
+                if vel == [0.0; 3] && holder.is_some() {
+                    // In a hand: it moves with the hand, a few cm.
+                    disc[1] += 0.01 * (k as f32 * 0.3).sin();
+                }
+                if let Some(h) = holder {
+                    stamp += 1_000_000 / hz;
+                    let mut d = [0u8; 64];
+                    d[0..2].copy_from_slice(&(h as u16).to_le_bytes());
+                    d[4..8].copy_from_slice(&msg::DISC_OBJECT_ID.to_le_bytes());
+                    d[8..12].copy_from_slice(&stamp.to_le_bytes());
+                    let resets = s.arena.disc_resets & 0xf;
+                    d[24] = (2 << 4 | resets) as u8;
+                    d[25] = if vel == [0.0; 3] { 2 } else { 0 };
+                    tape::encode_body(&mut d, disc, [0.0, 0.0, 0.0, 1.0], vel);
+                    s.on_mailbox(a[h], PHYSICS, 7, &d);
+                }
+            } else if !playing {
+                vel = [0.0; 3];
+            }
+            s.run_rules();
+            // The pre-match count and the launch walk, 10x: nothing to play.
+            if matches!(s.arena.phase, Phase::Countdown | Phase::Launch) {
+                for _ in 0..9 {
+                    s.arena_rules();
+                    s.tape_frame();
+                }
+            }
+            if k % (hz as usize) == 0 {
+                println!(
+                    "t {:5.1} phase {:?} clock {:6.1} plays {plays} holder {holder:?} granted {:#x} disc {:?} vel {vel:?} score {}-{} tape {}",
+                    start.elapsed().as_secs_f32(), s.arena.phase, s.arena.clock, s.arena.granted, disc.map(|v| (v * 10.0).round() / 10.0), s.arena.blue, s.arena.red, s.tape.is_some()
+                );
+            }
+            if s.arena.phase == Phase::Over {
+                let at = *over_at.get_or_insert(Instant::now());
+                if s.tape.is_none() || at.elapsed() > TAPE_AFTER_MATCH + Duration::from_secs(2) {
+                    break rec_path.clone();
+                }
+            }
+            let next = start + Duration::from_micros(k as u64 * 1_000_000 / u64::from(hz));
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        };
+        let saves = s.peers[&a[1]].stats.get(Stat::Saves);
+        for (i, addr) in a.iter().enumerate() {
+            println!("slot {i} stats {:?}", s.peers[addr].stats.v);
+        }
+        println!("score {} - {}, goalie saves {saves}, plays {plays}", s.arena.blue, s.arena.red);
+        let (s_blue, s_red) = (s.arena.blue as u8, s.arena.red as u8);
+        let path = path.expect("the match was recorded");
+        drop(s);
+        // The writer thread writes the file whole once the match is done.
+        let mut bytes = Vec::new();
+        for _ in 0..500 {
+            if let Ok(b) = std::fs::read(&path) {
+                bytes = b;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!bytes.is_empty(), "the file was written");
+        // Read back as the viewer's DecompressorV3 does.
+        let r = tape::tests::read(&bytes);
+        assert_eq!(r.players, ["BlueStriker", "BlueGoalie", "OrangeStriker", "OrangeGoalie"]);
+        assert_eq!(r.map, 2 << 1, "mpl_arena_a, public");
+        let summary: serde_json::Value = serde_json::from_str(r.summary.as_deref().expect("the summary after the chunks")).unwrap();
+        println!("summary: {summary}");
+        assert_eq!(summary["blue"], s_blue, "{summary}");
+        assert_eq!(summary["goals"].as_array().unwrap().len(), 1);
+        assert_eq!(summary["goals"][0]["scorer"], "BlueStriker");
+        let last = r.frames.last().unwrap();
+        assert_eq!(last.score, (s_blue, s_red));
+        let goalie = last.players.iter().find(|p| p.1 == "BlueGoalie").unwrap();
+        assert_eq!(goalie.7, saves, "every save the server credited is in the file");
+        assert_eq!(last.players.iter().find(|p| p.1 == "BlueStriker").unwrap().6, 1, "the goal");
+        assert!(r.frames.iter().any(|f| f.last_scorer.as_deref() == Some("BlueStriker")));
+        let statuses: Vec<u8> = r.frames.iter().map(|f| f.status).fold(Vec::new(), |mut v, s| {
+            if v.last() != Some(&s) {
+                v.push(s);
+            }
+            v
+        });
+        println!("phases in the file: {statuses:?}");
+        assert!(statuses.contains(&tape::status::PLAYING) && statuses.contains(&tape::status::SCORE) && statuses.last() == Some(&tape::status::POST_MATCH));
+        for f in &r.frames {
+            assert_eq!(f.players.len(), 4, "every player in every frame");
+            for p in &f.players {
+                assert!(p.3.iter().all(|c| c.is_finite() && c.abs() < 100.0), "{:?}", p.3);
+            }
+        }
+        let secs = (last.time_ms - r.frames[0].time_ms) as f64 / 1000.0;
+        println!(
+            "{} frames, {secs:.1} s, {} bytes ({:.1} KB a minute)\nreplay: {}",
+            r.frames.len(),
+            bytes.len(),
+            bytes.len() as f64 / 1024.0 / (secs / 60.0),
+            path.display()
+        );
     }
 
     /// A low-ping goalie's save reaches the server before the high-ping
