@@ -38,6 +38,11 @@
  "standard_chassis_private": true,
  "disc_curve_private": false,
  "disc_spawn_private": 1,
+ "close_goal_points_public": 0,
+ "close_goal_points_private": 0,
+ "close_goal_distance": 2.0,
+ "two_point_goals_public": true,
+ "two_point_goals_private": true,
  "round_rules": {
   "round_time": 300.0,
   "sudden_death_round_over_time": 5.0,

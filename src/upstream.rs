@@ -125,6 +125,21 @@ pub struct Upstreams {
     /// when that isn't this machine's own address and UDP port: a tunnel
     /// such as playit.gg. Announced with nakama's `serveraddr=`.
     public_addrs: Vec<String>,
+    /// A region other than `default`: sent as EchoVRCE's `regions=` URL
+    /// parameter (with `default`, to stay in the public pool), not as the
+    /// registration's region symbol, which EchoVRCE no longer reads
+    /// ("The 'serverregion' command line argument is deprecated").
+    regions: Option<String>,
+}
+
+/// Pure: the `regions=` value for `region`, or none for the default one.
+fn regions_param(region: &str) -> Option<String> {
+    let r = region.trim();
+    if r.is_empty() || r.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    let enc: String = r.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    Some(format!("default,{enc}"))
 }
 
 impl Upstreams {
@@ -133,7 +148,9 @@ impl Upstreams {
             Backend::EchoRelay { url } | Backend::Nakama { url } if is_serverdb(url) => Some(login_from_serverdb(url)),
             _ => None,
         });
-        Arc::new(Self { backend, lan_ip, region: sns::symbol(region), login_url, instances: DashMap::new(), wide_registration: AtomicBool::new(true), registration_confirmed: AtomicBool::new(false), backend_nakama: AtomicBool::new(false), layout_flips: Default::default(), layout_quick: AtomicBool::new(false), gate: Gate::new(), start: Instant::now(), public_addrs })
+        let regions = regions_param(region);
+        let region = if regions.is_some() { sns::symbol("default") } else { sns::symbol(region) };
+        Arc::new(Self { backend, lan_ip, region, regions, login_url, instances: DashMap::new(), wide_registration: AtomicBool::new(true), registration_confirmed: AtomicBool::new(false), backend_nakama: AtomicBool::new(false), layout_flips: Default::default(), layout_quick: AtomicBool::new(false), gate: Gate::new(), start: Instant::now(), public_addrs })
     }
     /// The backend URL for one instance's socket: with its public address
     /// (`serveraddr=`) when it has one. A host name is looked up here, at
@@ -141,7 +158,12 @@ impl Upstreams {
     /// the name's first address, which may be IPv6, and Echo reaches only
     /// IPv4.
     async fn instance_url(&self, idx: u32, url: &str) -> String {
-        let url = with_features(url);
+        let mut url = with_features(url);
+        if let Some(r) = &self.regions
+            && !url.contains("regions=")
+        {
+            url = format!("{url}&regions={r}");
+        }
         let Some(addr) = self.public_addrs.get(idx as usize).filter(|_| !url.contains("serveraddr=")) else { return url };
         let addr = match tokio::net::lookup_host(addr.as_str()).await {
             Ok(mut found) => match found.find(SocketAddr::is_ipv4) {
@@ -511,11 +533,30 @@ fn from_echorelay(up: &Upstreams, idx: u32, symbol: u64, p: &[u8]) -> Result<Opt
     }))
 }
 
+/// The ServerDB socket: signed in by the URL's own credentials, or (an
+/// account file) with the account's session as `Authorization: Bearer`.
+async fn dial_serverdb(url: &str) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = url.into_client_request().context("the ServerDB address")?;
+    if crate::account::in_use() {
+        let token = crate::account::bearer().await.context("signing in to EchoVRCE")?;
+        let v = format!("Bearer {token}").parse().context("the session")?;
+        req.headers_mut().insert(tokio_tungstenite::tungstenite::http::header::AUTHORIZATION, v);
+    }
+    match tokio_tungstenite::connect_async(req).await {
+        Ok((ws, _)) => Ok(ws),
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status().as_u16() == 401 && crate::account::in_use() => {
+            bail!("EchoVRCE refused the account's session (401): sign in with Discord again")
+        }
+        Err(e) => Err(e).context("connecting to ServerDB"),
+    }
+}
+
 async fn bridge_echorelay(up: &Upstreams, idx: u32, local: WebSocket, url: &str) -> Result<()> {
     // (nakama behind a /serverdb path reads the features too; EchoRelay
     // ignores query keys it does not know.)
     let url = up.instance_url(idx, url).await;
-    let (remote, _) = tokio::time::timeout(REG_RETRY, tokio_tungstenite::connect_async(url.as_str())).await.context("the ServerDB did not answer the connection")?.context("connecting to ServerDB")?;
+    let remote = tokio::time::timeout(REG_RETRY, dial_serverdb(&url)).await.context("the ServerDB did not answer the connection")??;
     debug!(instance = idx, "connected to EchoRelay ServerDB");
     let mut nakama = false;
     let mut registering = false;
@@ -1155,6 +1196,15 @@ mod tests {
         }
         assert_eq!(body, want);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_region_goes_in_the_url_with_default() {
+    assert_eq!(regions_param("default"), None);
+    assert_eq!(regions_param(" "), None);
+    assert_eq!(regions_param("uk-london"), Some("default,uk-london".into()));
+    assert_eq!(regions_param("my region"), Some("default,my%20region".into()));
 }
 
 #[cfg(test)]

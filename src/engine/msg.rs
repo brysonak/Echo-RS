@@ -458,9 +458,6 @@ fn hex(s: &str) -> Vec<u8> {
 
 pub struct Captured {
     pub ids: Vec<(u64, Vec<u8>)>,
-    pub balance: Vec<(u64, Vec<u8>)>,
-    /// The same for games without EchoCombat (stock gear tables).
-    pub balance_stock: Vec<(u64, Vec<u8>)>,
     pub baselines: Vec<(u64, Vec<Vec<u8>>)>,
     pub private_ids: Vec<u8>,
     /// The social lobby's IdsResponse as sent: stock's 18 entries, then the 38
@@ -494,23 +491,6 @@ pub fn captured() -> &'static Captured {
             (LEVEL_FISSION_CLIMAX, hex(include_str!("data/combat_fission_climax_ids.hex"))),
             (super::combat::LEVEL_GAUSS, hex(include_str!("data/combat_gauss_ids.hex"))),
         ],
-        // Clients play with these values; the host's changes are merged in.
-        balance: vec![
-            (LEVEL_SOCIAL, super::balance::apply(hex(include_str!("data/balance_settings_mass_update.hex")))),
-            (LEVEL_ARENA, super::balance::apply(hex(include_str!("data/balance_settings_arena_4bbc.hex")))),
-            (super::combat::LEVEL_DYSON, super::balance::apply(hex(include_str!("data/combat_dyson_balance.hex")))),
-            (super::combat::LEVEL_COMBUSTION, super::balance::apply(hex(include_str!("data/combat_combustion_balance.hex")))),
-            (super::combat::LEVEL_FISSION, super::balance::apply(hex(include_str!("data/combat_fission_balance.hex")))),
-            (super::combat::LEVEL_GAUSS, super::balance::apply(hex(include_str!("data/combat_gauss_balance.hex")))),
-        ],
-        balance_stock: vec![
-            (LEVEL_SOCIAL, super::balance::apply_stock(hex(include_str!("data/balance_settings_mass_update.hex")))),
-            (LEVEL_ARENA, super::balance::apply_stock(hex(include_str!("data/balance_settings_arena_4bbc.hex")))),
-            (super::combat::LEVEL_DYSON, super::balance::apply_stock(hex(include_str!("data/combat_dyson_balance.hex")))),
-            (super::combat::LEVEL_COMBUSTION, super::balance::apply_stock(hex(include_str!("data/combat_combustion_balance.hex")))),
-            (super::combat::LEVEL_FISSION, super::balance::apply_stock(hex(include_str!("data/combat_fission_balance.hex")))),
-            (super::combat::LEVEL_GAUSS, super::balance::apply_stock(hex(include_str!("data/combat_gauss_balance.hex")))),
-        ],
         baselines: vec![
             (LEVEL_SOCIAL, vec![hex(include_str!("data/replicated_delta_unreliable_vars_045c.hex"))]),
             (super::combat::LEVEL_DYSON, vec![hex(include_str!("data/combat_dyson_rep_s0.hex"))]),
@@ -543,33 +523,59 @@ pub fn captured() -> &'static Captured {
 }
 
 /// The public arena timings and rules, from the `mp_arena_rules` clients get.
+/// The balance blocks clients get, with the host's changes merged in:
+/// worked out again after each `rules-reload`.
+pub struct Blocks {
+    pub balance: Vec<(u64, Vec<u8>)>,
+    /// For games without EchoCombat (see `balance::apply_stock`).
+    pub balance_stock: Vec<(u64, Vec<u8>)>,
+    pub arena_public: super::balance::ArenaPublic,
+    pub arena_private: super::rules::Rules,
+}
+
+pub fn blocks() -> std::sync::Arc<Blocks> {
+    static B: std::sync::RwLock<Option<(u64, std::sync::Arc<Blocks>)>> = std::sync::RwLock::new(None);
+    let generation = super::balance::generation();
+    if let Some((g, b)) = B.read().expect("blocks").as_ref()
+        && *g == generation
+    {
+        return b.clone();
+    }
+    let built = std::sync::Arc::new(build_blocks());
+    *B.write().expect("blocks") = Some((generation, built.clone()));
+    built
+}
+
+fn build_blocks() -> Blocks {
+    use super::balance::{apply, apply_stock};
+    let raw = |l: u64| -> Vec<u8> {
+        match l {
+            LEVEL_SOCIAL => hex(include_str!("data/balance_settings_mass_update.hex")),
+            LEVEL_ARENA => hex(include_str!("data/balance_settings_arena_4bbc.hex")),
+            super::combat::LEVEL_DYSON => hex(include_str!("data/combat_dyson_balance.hex")),
+            super::combat::LEVEL_COMBUSTION => hex(include_str!("data/combat_combustion_balance.hex")),
+            super::combat::LEVEL_FISSION => hex(include_str!("data/combat_fission_balance.hex")),
+            _ => hex(include_str!("data/combat_gauss_balance.hex")),
+        }
+    };
+    let levels = [LEVEL_SOCIAL, LEVEL_ARENA, super::combat::LEVEL_DYSON, super::combat::LEVEL_COMBUSTION, super::combat::LEVEL_FISSION, super::combat::LEVEL_GAUSS];
+    // Clients play with these values; the host's changes are merged in.
+    let balance: Vec<(u64, Vec<u8>)> = levels.iter().map(|&l| (l, apply(raw(l)))).collect();
+    let balance_stock = levels.iter().map(|&l| (l, apply_stock(raw(l)))).collect();
+    let rules = balance.iter().find(|(l, _)| *l == LEVEL_ARENA).and_then(|(_, b)| super::balance::document(b, "mp_arena_rules"));
+    let server = super::balance::server_arena();
+    let arena_public = rules.as_ref().map(super::balance::ArenaPublic::from_rules).unwrap_or_default();
+    let arena_private = super::rules::Rules::from_private(rules.as_ref().unwrap_or(&serde_json::Value::Null), &server);
+    Blocks { balance, balance_stock, arena_public, arena_private }
+}
+
 pub fn arena_public() -> super::balance::ArenaPublic {
-    static A: std::sync::OnceLock<super::balance::ArenaPublic> = std::sync::OnceLock::new();
-    *A.get_or_init(|| {
-        captured()
-            .balance
-            .iter()
-            .find(|(l, _)| *l == LEVEL_ARENA)
-            .and_then(|(_, b)| super::balance::document(b, "mp_arena_rules"))
-            .map(|r| super::balance::ArenaPublic::from_rules(&r))
-            .unwrap_or_default()
-    })
+    blocks().arena_public
 }
 
 /// A private match's starting rules, from the `mp_arena_rules` clients get.
 pub fn arena_private_rules() -> super::rules::Rules {
-    static R: std::sync::OnceLock<super::rules::Rules> = std::sync::OnceLock::new();
-    R.get_or_init(|| {
-        let server = super::balance::server_arena();
-        let none = serde_json::Value::Null;
-        captured()
-            .balance
-            .iter()
-            .find(|(l, _)| *l == LEVEL_ARENA)
-            .and_then(|(_, b)| super::balance::document(b, "mp_arena_rules"))
-            .map_or_else(|| super::rules::Rules::from_private(&none, &server), |r| super::rules::Rules::from_private(&r, &server))
-    })
-    .clone()
+    blocks().arena_private.clone()
 }
 
 fn private_arena(level: u64, mode: u64) -> bool {

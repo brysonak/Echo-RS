@@ -9,6 +9,7 @@
 //! The embedded game servers can instead serve an external nakama or EchoRelay
 //! backend (`--backend nakama|echorelay --upstream <url>`).
 
+mod account;
 mod decap;
 mod engine;
 mod lobby;
@@ -124,6 +125,14 @@ struct Args {
     /// nakama fleet URL or EchoRelay `serverdb_host` (with `?api_key=` if set).
     #[arg(long, env = "ERS_UPSTREAM")]
     upstream: Option<String>,
+
+    /// The host's EchoVRCE account signed in with Discord (a device code
+    /// approved on echovrce.com): a JSON file with its refresh token, which
+    /// the server renews and writes back. The game servers then register on
+    /// EchoVRCE's token route (`--upstream` default `ws://g.echovrce.com:80/nevr`)
+    /// with the account's session instead of a Discord ID and password.
+    #[arg(long, env = "ERS_ACCOUNT_FILE")]
+    account_file: Option<std::path::PathBuf>,
 
     /// EchoRelay login service (`loginservice_host`), where players' loadout
     /// changes are saved. Default: the ServerDB host's `/login`.
@@ -269,6 +278,12 @@ struct Args {
     /// player of every running session. Off when unset.
     #[arg(long, env = "ERS_GOD_VOICE_PORT")]
     god_voice_port: Option<u16>,
+
+    /// Held-disc gap filling off: while a lossy holder's disc states are
+    /// missing, the others see the disc stand still and jump, as before.
+    /// (On by default; `disc-fill on|off` changes it live.)
+    #[arg(long, env = "ERS_NO_DISC_FILL")]
+    no_disc_fill: bool,
 
     /// Match replays: every arena match is written to this folder as a
     /// `.butter` file (Spark ButterReplays v3) the Demo Viewer opens. Off when unset.
@@ -465,6 +480,8 @@ async fn main() -> Result<()> {
     }
     // The launcher changes a running server by writing lines to its stdin:
     // `frame-hz N`, `servers MAX KEPT` (most at once, kept running),
+    // `rules-reload [FILE]` (the game rules read again, live),
+    // `disc-fill on|off` (held-disc gap filling),
     // `drain` (for an update: lock running matches, stop the idle servers,
     // and exit once every one is empty), and `mute ID` / `unmute ID` (a
     // player's voice, for everyone on the server).
@@ -478,6 +495,21 @@ async fn main() -> Result<()> {
                 match engine::session::set_server_mute(id, on) {
                     Some(changed) => tracing::info!(id, muted = on, changed, "server-wide voice mute"),
                     None => tracing::warn!(id, "{cmd}: not a player id (like OVR_ORG-123)"),
+                }
+                continue;
+            }
+            // `rules-reload [FILE]`: the host's game rules read again, for
+            // every match running and every one after.
+            if let (Some("disc-fill"), Some(v @ ("on" | "off"))) = (line.split_whitespace().next(), line.split_whitespace().nth(1)) {
+                engine::session::set_disc_fill(v == "on");
+                tracing::info!(on = v == "on", "held-disc gap filling");
+                continue;
+            }
+            if line.split_whitespace().next() == Some("rules-reload") {
+                let path = line.split_whitespace().nth(1).map(std::path::PathBuf::from);
+                match engine::balance::reload(path.as_deref()) {
+                    Ok(n) => tracing::info!(values = n, "game rules reloaded: running matches take them now"),
+                    Err(e) => tracing::warn!("rules-reload: {e:#}"),
                 }
                 continue;
             }
@@ -535,7 +567,25 @@ async fn main() -> Result<()> {
         .await;
     }
 
-    let backend = match (args.backend, args.upstream.clone()) {
+    let mut upstream_url = args.upstream.clone();
+    if let Some(path) = &args.account_file {
+        // A refused sign-in exits cleanly: systemd's Restart=on-failure would
+        // only ask EchoVRCE again every 5 s, and be refused every time.
+        let signed_out = |e: &anyhow::Error| {
+            if e.downcast_ref::<account::SignedOut>().is_some() {
+                tracing::error!("{e:#}");
+                std::process::exit(0);
+            }
+        };
+        let a = account::load(path).inspect_err(signed_out)?;
+        info!(discord_id = %a.discord_id, username = %a.username, "the game servers sign in with the Discord-linked account");
+        let url = account::route(upstream_url.as_deref());
+        info!(route = %url.split('?').next().unwrap_or_default(), "registering on EchoVRCE's token route");
+        upstream_url = Some(url);
+        // Check the sign-in now, not at the first registration.
+        account::bearer().await.inspect_err(signed_out)?;
+    }
+    let backend = match (args.backend, upstream_url.clone()) {
         (BackendKind::Builtin, _) => upstream::Backend::Builtin,
         (BackendKind::Nakama, Some(url)) => upstream::Backend::Nakama { url },
         (BackendKind::Echorelay, Some(url)) => upstream::Backend::EchoRelay { url },
@@ -636,6 +686,7 @@ async fn main() -> Result<()> {
     *hub.scale_tx.lock() = Some(wake_tx.clone());
     let _ = wake_tx.send(());
     let pool_task = tokio::spawn(pool.clone().run(wake_rx));
+    engine::session::set_disc_fill(!args.no_disc_fill);
     if let Some(port) = args.god_voice_port {
         tokio::spawn(engine::god::listen(port));
     }

@@ -170,6 +170,8 @@ pub struct Transport {
     /// dropped, and our reliable frames sent again (lost on the way out or
     /// their ack lost on the way back).
     pub stats: LinkStats,
+    /// `stats` at the last `link_window`.
+    link_from: LinkStats,
 }
 
 /// Relay wait samples kept per window (the rest are not recorded).
@@ -196,6 +198,17 @@ pub struct LinkStats {
     pub mb_lost: u64,
     pub mb_late: u64,
     pub resends: u64,
+    /// The peer's packets by their sequence number, which every packet
+    /// carries one more of: ones that got here and checked out, and the
+    /// highest number seen. A number skipped never reached this machine.
+    pub pkts_ok: u64,
+    pub seq_first: Option<u64>,
+    pub seq_hi: u64,
+    /// Packets from the peer's address thrown away here: MAC wrong, no IV
+    /// for their number (too far behind or ahead), or not decrypting.
+    pub bad_mac: u64,
+    pub bad_iv: u64,
+    pub bad_decrypt: u64,
 }
 
 impl LinkStats {
@@ -204,6 +217,27 @@ impl LinkStats {
         let total = self.mb_in + self.mb_lost;
         if total == 0 { 0.0 } else { self.mb_lost as f32 * 100.0 / total as f32 }
     }
+
+    /// Packets the peer sent that never got here, in percent: sequence
+    /// numbers skipped. (Game frames can also be skipped by the peer's own
+    /// game, without a packet going missing: that's `loss_pct` only.)
+    pub fn net_loss_pct(&self) -> f32 {
+        let Some(first) = self.seq_first else { return 0.0 };
+        let span = self.seq_hi.saturating_sub(first) + 1;
+        if span == 0 { 0.0 } else { span.saturating_sub(self.pkts_ok) as f32 * 100.0 / span as f32 }
+    }
+}
+
+/// One peer's link over a `Transport::link_window` (30 s in the logs).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LinkDelta {
+    /// Their game frames that never came, in percent.
+    pub frame_loss_pct: f32,
+    /// Their packets that never reached this machine, in percent.
+    pub net_loss_pct: f32,
+    pub late: u64,
+    pub dropped_here: u64,
+    pub pkts: u64,
 }
 
 fn ring_add(f: u16, n: u16) -> u16 {
@@ -270,17 +304,32 @@ impl Transport {
             relay_waits: Vec::new(),
             window_from: (Instant::now(), 0, 0),
             stats: LinkStats::default(),
+            link_from: LinkStats::default(),
         }
     }
 
     /// Decrypt and process one datagram. Returns the decoded messages, or
     /// `None` if the packet is not ours.
     pub fn receive(&mut self, packet: &[u8]) -> Option<Received> {
-        let auth = crypto::authenticate(&self.inb.wire, &self.inb.keys, packet)?;
+        let Some(auth) = crypto::authenticate(&self.inb.wire, &self.inb.keys, packet) else {
+            self.stats.bad_mac += 1;
+            return None;
+        };
         let seq = auth.sequence();
-        let iv = self.inb.iv_for(seq)?;
+        let Some(iv) = self.inb.iv_for(seq) else {
+            self.stats.bad_iv += 1;
+            return None;
+        };
         let mut plain = Vec::with_capacity(packet.len());
-        crypto::decrypt(auth, &self.inb.keys, &iv, &mut plain)?;
+        if crypto::decrypt(auth, &self.inb.keys, &iv, &mut plain).is_none() {
+            self.stats.bad_decrypt += 1;
+            return None;
+        }
+        self.stats.pkts_ok += 1;
+        let first = *self.stats.seq_first.get_or_insert(seq);
+        if seq >= first {
+            self.stats.seq_hi = self.stats.seq_hi.max(seq);
+        }
         if plain.len() < 8 {
             return None;
         }
@@ -546,6 +595,27 @@ impl Transport {
             relay_p50_us: at(50),
             relay_p95_us: at(95),
             relay_max_us: w.last().copied().unwrap_or(0),
+        }
+    }
+
+    /// The link since the last call: what the peer's frames and packets lost
+    /// on the way here, and what was thrown away here.
+    pub fn link_window(&mut self) -> LinkDelta {
+        let (a, b) = (self.link_from, self.stats);
+        self.link_from = b;
+        let frames = (b.mb_in - a.mb_in) + (b.mb_lost - a.mb_lost);
+        let pkts = b.pkts_ok - a.pkts_ok;
+        // Sequence numbers covered this window: from the last one seen before.
+        let span = match a.seq_first {
+            Some(_) => b.seq_hi.saturating_sub(a.seq_hi),
+            None => b.seq_first.map_or(0, |f| b.seq_hi.saturating_sub(f) + 1),
+        };
+        LinkDelta {
+            frame_loss_pct: if frames == 0 { 0.0 } else { (b.mb_lost - a.mb_lost) as f32 * 100.0 / frames as f32 },
+            net_loss_pct: if span == 0 { 0.0 } else { span.saturating_sub(pkts) as f32 * 100.0 / span as f32 },
+            late: b.mb_late - a.mb_late,
+            dropped_here: (b.bad_mac - a.bad_mac) + (b.bad_iv - a.bad_iv) + (b.bad_decrypt - a.bad_decrypt),
+            pkts,
         }
     }
 
@@ -822,6 +892,50 @@ mod tests {
         let mut out = Vec::new();
         tx.mailbox_now(0x1234, 7, &[b; 16], &mut out);
         out.iter().filter_map(|p| rx.receive(p)).map(|r| r.mailbox.len()).sum()
+    }
+
+    /// Packets lost on the way show as network loss; frames a game skips
+    /// without losing a packet show as frame loss only; a mangled packet
+    /// is counted as thrown away here.
+    #[test]
+    fn link_window_tells_network_loss_from_skipped_frames() {
+        let (mut tx, mut rx) = pair();
+        let packet = |tx: &mut Transport| {
+            let mut out = Vec::new();
+            tx.mailbox_now(0x1234, 7, &[1; 16], &mut out);
+            assert_eq!(out.len(), 1);
+            out.pop().unwrap()
+        };
+        // 100 packets, every 10th lost on the way.
+        for i in 0..100 {
+            let p = packet(&mut tx);
+            if i % 10 != 5 {
+                rx.receive(&p);
+            }
+        }
+        let d = rx.link_window();
+        assert_eq!(d.pkts, 90);
+        assert!((d.net_loss_pct - 10.0).abs() < 1.5, "net {}", d.net_loss_pct);
+        assert!((d.frame_loss_pct - 10.0).abs() < 1.5, "frames {}", d.frame_loss_pct);
+        // Next window: every packet arrives, but the game skips frame numbers.
+        for _ in 0..50 {
+            tx.mb_next = ring_add(tx.mb_next, 1);
+            let p = packet(&mut tx);
+            rx.receive(&p);
+        }
+        let d = rx.link_window();
+        assert_eq!(d.net_loss_pct, 0.0);
+        assert!(d.frame_loss_pct > 40.0, "frames {}", d.frame_loss_pct);
+        // A packet damaged on the way is thrown away here, not lost.
+        let mut p = packet(&mut tx);
+        let n = p.len();
+        p[n - 1] ^= 0xff;
+        rx.receive(&p);
+        let ok = packet(&mut tx);
+        rx.receive(&ok);
+        let d = rx.link_window();
+        assert_eq!(d.dropped_here + d.pkts, 2, "{d:?}");
+        assert!(rx.stats.net_loss_pct() < 10.0);
     }
 
     /// A lagging player's frame counter far ahead (a long stall): his body

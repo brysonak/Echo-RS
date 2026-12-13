@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "echo-rust-server"
-version = "0.5.8"
+version = "0.5.9"
 dependencies = [
  "aes",
  "anyhow",

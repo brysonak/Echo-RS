@@ -3,6 +3,48 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.5.9 (2026-12-13)
+
+### New
+- Game rules change live. `rules-reload [FILE]` on the server's command
+  line reads the rules file again: public matches use the new values at
+  once, and a private match gets each starting value the host changed put
+  on its RULES screen (rows the host left alone keep what the players
+  chose). Everyone connected gets the new balance block. The launcher's
+  Rules page now works while the server runs, with an "Apply now" button,
+  and the VM app applies saved rules without a restart.
+- Two scoring rules, for public and private matches each:
+  `close_goal_points_public/private` makes goals thrown from within
+  `close_goal_distance` (2 m) worth that many points (0: off; slam dunks
+  count as close), and `two_point_goals_public/private` off makes other
+  zone 0 goals pass straight through, as an own goal does with self goaling
+  off, so only 3-pointers (and the close zone, if set) count.
+- Held-disc gap filling: while a lossy holder's disc states are missing,
+  the others see the disc moved on at the hand's speed instead of standing
+  still and jumping. Only what others see changes: the holder gets none, and
+  goals, stats and grabs go by the holder's real states. `--no-disc-fill`
+  or `disc-fill off` turns it off.
+- Host with a Discord sign-in instead of a password, as the Echo VR
+  launcher's Server host does. `--account-file FILE` holds the sign-in from
+  a code approved on echovrce.com. The server renews it itself, writes it
+  back each time, and registers its game servers on EchoVRCE's token route
+  (`ws://g.echovrce.com:80/nevr`, the guilds and regions of `--upstream`
+  kept) with the session as `Authorization: Bearer`. A refused sign-in
+  stops the server cleanly instead of restarting it over and over. The VM
+  app has "Sign in with Discord" in Settings, with the config file as the
+  other choice.
+- Link quality in the log: every 30 s, a player losing over 1% gets a
+  line with frames lost and packets that never reached the server, apart,
+  and anything thrown away here. The "player left" line has both too.
+
+### Fixed
+- Replay uploads: a bot address ending in `/replays` (as the launcher and
+  VM app save it) was posted to `/replays/replays`. Any 4xx from the bot
+  now stops the upload at once, and each failed try is logged.
+- Replay posts list spectators and players who left mid-match.
+- The joust call only plays for a grab in the middle of the map soon after
+  a centre launch, not for a disc grabbed in a team's half.
+
 ## 0.5.8 (2026-12-12)
 
 ### New

@@ -182,7 +182,7 @@ fn arena_scope(path: &[String]) -> Scope {
         return Scope::Private;
     }
     let public_round = path.first().is_some_and(|f| f == "round_rules");
-    if public_round || matches!(k, "mercy_win_point_spread" | "self_goaling_public" | "goalie_ping_advantage_public" | "team_only_voice_public") {
+    if public_round || k.ends_with("_public") || k == "mercy_win_point_spread" {
         return Scope::Public;
     }
     Scope::Both

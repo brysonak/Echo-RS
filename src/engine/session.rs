@@ -417,6 +417,38 @@ struct Peer {
     acks_logged: u32,
 }
 
+/// A joust: the first grab after a centre launch, within this far of the
+/// centre along the arena's length (mm) and this soon after play began.
+const JOUST_ZONE_MM: i32 = 6_000;
+const JOUST_WINDOW: Duration = Duration::from_secs(8);
+
+/// Held-disc gap filling (`fill_disc_gap`): once the holder's disc states
+/// stop for this long, the others get a predicted one every `FILL_EVERY`,
+/// for at most `FILL_MAX` after the last real one.
+const FILL_AFTER: Duration = Duration::from_millis(40);
+const FILL_EVERY: Duration = Duration::from_millis(11);
+const FILL_MAX: Duration = Duration::from_millis(250);
+/// A hand moves no faster than this (mm/ms = m/s) in a prediction.
+const FILL_MAX_SPEED: f32 = 12.0;
+
+/// The last two disc states the holder sent with the disc in a hand.
+struct DiscFill {
+    from: SocketAddr,
+    key: u64,
+    state: Vec<u8>,
+    at: Instant,
+    /// Velocity (mm per µs of the holder's own clock) from the two last.
+    vel: [f32; 3],
+    sent_at: Option<Instant>,
+}
+
+static DISC_FILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Held-disc gap filling on or off (`--no-disc-fill`, `disc-fill on|off`).
+pub fn set_disc_fill(on: bool) {
+    DISC_FILL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 const SPAWN_WAIT_MAX: Duration = Duration::from_secs(45);
 
 /// The other players' body traffic, held back until a newcomer spawns.
@@ -798,6 +830,8 @@ struct Arena {
     granted: u32,
     /// The holder's last forwarded disc state (64 bytes, still moving).
     holder_state: Option<Vec<u8>>,
+    /// The holder's disc in a hand, for filling gaps in it: see `fill_disc_gap`.
+    disc_fill: Option<DiscFill>,
     /// The last grant that took the disc from another player, while that
     /// player's late states are still ordered against it.
     takeover: Option<Takeover>,
@@ -902,6 +936,7 @@ impl Arena {
             disc_resets: 0,
             granted: u32::MAX,
             holder_state: None,
+            disc_fill: None,
             takeover: None,
             goal_flight: 0,
             goal_watch: None,
@@ -1768,6 +1803,13 @@ pub struct Session {
     /// Per slot: the last voice sequence number sent out for it, and the
     /// offset added to its player's own numbers once god voice used it.
     voice_seq: [Option<u16>; MAX_SLOTS],
+    /// The host's rules as this session last took them (`rules-reload`),
+    /// and the private match defaults they gave.
+    rules_gen: u64,
+    private_defaults: Rules,
+    /// Tests: scoring rules of their own, not the host's.
+    #[cfg(test)]
+    scoring_for_test: Option<super::balance::Scoring>,
     voice_off: [u16; MAX_SLOTS],
     /// Last touch request seq per (slot, object): each client counts its
     /// requests per object.
@@ -1995,7 +2037,8 @@ fn combat_for(level: u64) -> Option<super::combat::Combat> {
     if !super::combat::LEVELS.contains(&level) {
         return None;
     }
-    let block = captured().balance.iter().find(|(l, _)| *l == level).map(|(_, b)| b.as_slice())?;
+    let blocks = super::msg::blocks();
+    let block = blocks.balance.iter().find(|(l, _)| *l == level).map(|(_, b)| b.as_slice())?;
     let name = match level {
         super::combat::LEVEL_DYSON => "mpl_combat_dyson_map_settings",
         super::combat::LEVEL_COMBUSTION => "mpl_combat_combustion_map_settings",
@@ -2142,6 +2185,10 @@ impl Session {
             tape: None,
             tape_disc: None,
             voice_seq: [None; MAX_SLOTS],
+            rules_gen: super::balance::generation(),
+            private_defaults: super::msg::arena_private_rules(),
+            #[cfg(test)]
+            scoring_for_test: None,
             voice_off: [0; MAX_SLOTS],
             touch_seq: HashMap::new(),
             parked_loadouts: Vec::new(),
@@ -2493,7 +2540,8 @@ impl Session {
             return true;
         }
         let data = self.info.data();
-        if let Some((_, body)) = captured().balance.iter().find(|(l, _)| *l == data) {
+        let blocks = super::msg::blocks();
+        if let Some((_, body)) = blocks.balance.iter().find(|(l, _)| *l == data) {
             debug!(%addr, "EchoCombat seen: its gear tables");
             self.reliable_to(addr, BALANCE_UPDATE, body);
         }
@@ -2505,7 +2553,8 @@ impl Session {
     fn send_balance(&mut self, to: SocketAddr) {
         self.balance_wait.remove(&to);
         let stock = super::balance::echocombat_base() && !self.ec_clients.contains(&to);
-        let blocks = if stock { &captured().balance_stock } else { &captured().balance };
+        let all = super::msg::blocks();
+        let blocks = if stock { &all.balance_stock } else { &all.balance };
         let data = self.info.data();
         match blocks.iter().find(|(l, _)| *l == data) {
             Some((_, body)) => {
@@ -2936,7 +2985,9 @@ impl Session {
                         // frame, beside the holder's own state.
                         if f[25] & 0xf == 2 {
                             self.relay_mailbox(from, ty, key, &f);
+                            self.note_held_disc(from, key, &f);
                         } else {
+                            self.arena.disc_fill = None;
                             let mut pkts = Vec::new();
                             for (a, p) in self.peers.iter_mut() {
                                 if *a != from && p.stage == Stage::Joined && p.spawned() {
@@ -3629,7 +3680,18 @@ impl Session {
                 (ent.generation + 1) % 15
             };
             if self.arena_level && !release {
-                if std::mem::take(&mut self.arena.joust_open)
+                // A joust is only won in the middle of the map, soon after a
+                // launch from the centre: a disc grabbed after it drifted
+                // or was knocked into a team's half is no joust.
+                let depth = self.arena.last_disc.map_or(0, |d| d.2);
+                let soon = self.arena.play_began.is_some_and(|t| t.elapsed() <= JOUST_WINDOW);
+                let joust = std::mem::take(&mut self.arena.joust_open);
+                if joust && !(depth.abs() <= JOUST_ZONE_MM && soon) {
+                    debug!(depth, soon, "first grab after a centre launch, away from the middle: no joust");
+                }
+                if joust
+                    && depth.abs() <= JOUST_ZONE_MM
+                    && soon
                     && let Some(p) = self.slot_addr.get((new_owner & 0xffff) as usize).copied().flatten().and_then(|a| self.peers.get_mut(&a))
                 {
                     p.extra.jousts_won += 1;
@@ -3978,7 +4040,22 @@ impl Session {
             info!(slot = owner, private = self.arena.private, "own goal with self goaling off: not counted");
             return;
         }
-        let g = self.arena.tracker.goal(now, hit, if blue_scored { TEAM_BLUE } else { TEAM_ORANGE });
+        // This server's scoring rules: a goal from a zone that doesn't count
+        // goes on through, as an own goal does with self goaling off.
+        #[allow(unused_mut)]
+        let mut scoring = super::msg::arena_public().scoring(self.arena.private);
+        #[cfg(test)]
+        if let Some(sc) = self.scoring_for_test {
+            scoring = sc;
+        }
+        if !own_goal
+            && let Some(d) = self.arena.tracker.shot_distance(hit, scoring_team)
+            && scoring.points(d).is_none()
+        {
+            info!(slot = owner, distance_m = d, private = self.arena.private, "2-point goal with 2-pointers off: not counted, the disc goes on");
+            return;
+        }
+        let g = self.arena.tracker.goal(now, hit, if blue_scored { TEAM_BLUE } else { TEAM_ORANGE }, &scoring);
         self.apply_credits();
         let mut hat_trick = false;
         if g.goal_type != super::stats::GOAL_SELF {
@@ -4290,7 +4367,7 @@ impl Session {
             self.departed.insert(x, Departed { at: now, team: p.team, stats: p.stats, extra: p.extra, cstats: p.cstats });
         }
         let l = p.t.stats;
-        info!(%addr, slot = p.slot, players = self.player_count(), ping_ms = ?p.t.rtt_us().map(|u| (u + 500) / 1000), loss_pct = format_args!("{:.1}", l.loss_pct()), late = l.mb_late, resends = l.resends, "player left");
+        info!(%addr, slot = p.slot, players = self.player_count(), ping_ms = ?p.t.rtt_us().map(|u| (u + 500) / 1000), loss_pct = format_args!("{:.1}", l.loss_pct()), net_loss_pct = format_args!("{:.1}", l.net_loss_pct()), late = l.mb_late, resends = l.resends, dropped_here = l.bad_mac + l.bad_iv + l.bad_decrypt, "player left");
         self.last_activity = Instant::now();
     }
 
@@ -4640,6 +4717,10 @@ impl Session {
     pub fn server_frame(&mut self) {
         self.frame += 1;
         self.god_expire();
+        if self.rules_gen != super::balance::generation() {
+            self.rules_changed();
+        }
+        self.fill_disc_gap();
         // Wire frame word for this server frame (also the mailbox key bucket,
         // as native keys by it); `self.frame` stays the rules frame counter.
         let (frame, now_us) = wire_clock();
@@ -4735,6 +4816,23 @@ impl Session {
                     // Link quality every 30 s, for tuning: what the player's
                     // packets to us lose and how unevenly they arrive.
                     if log_links {
+                        // Every 30 s, in the normal log when a player loses
+                        // over 1%: frames (as the game counts them) against
+                        // packets (that never reached this machine).
+                        let d = p.t.link_window();
+                        if d.frame_loss_pct >= 1.0 || d.net_loss_pct >= 1.0 || d.dropped_here > 0 {
+                            info!(
+                                slot = s,
+                                ping_ms = ms,
+                                jitter_ms = p.t.jitter_us() / 1000,
+                                frame_loss_pct = format_args!("{:.1}", d.frame_loss_pct),
+                                net_loss_pct = format_args!("{:.1}", d.net_loss_pct),
+                                late = d.late,
+                                dropped_here = d.dropped_here,
+                                pkts = d.pkts,
+                                "link: losing packets (last 30 s)"
+                            );
+                        }
                         let l = p.t.stats;
                         // Packets this player got per second, and how long
                         // others' state waited here before going to them.
@@ -5476,6 +5574,79 @@ impl Session {
         }
     }
 
+    // ── Held-disc gap filling ──────────────────────────────────────────────
+
+    /// A state of the holder's with the disc in their hand: kept, with the
+    /// hand's velocity from the one before (both on the holder's own clock).
+    fn note_held_disc(&mut self, from: SocketAddr, key: u64, f: &[u8]) {
+        let stamp = |d: &[u8]| u32::from_le_bytes([d[8], d[9], d[10], d[11]]);
+        let mut vel = [0.0; 3];
+        if let Some(prev) = self.arena.disc_fill.as_ref().filter(|p| p.from == from)
+            && let (Some((_, x0, y0, z0)), Some((_, x1, y1, z1))) = (msg::disc_transform(&prev.state), msg::disc_transform(f))
+        {
+            let dt = stamp(f).wrapping_sub(stamp(&prev.state));
+            // Two states 4-150 ms apart on the holder's clock.
+            if (4_000..150_000).contains(&dt) {
+                let dt = dt as f32;
+                vel = [(x1 - x0) as f32 / dt, (y1 - y0) as f32 / dt, (z1 - z0) as f32 / dt];
+                let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt() * 1000.0;
+                if speed > FILL_MAX_SPEED {
+                    vel = vel.map(|v| v * FILL_MAX_SPEED / speed);
+                }
+            }
+        }
+        self.arena.disc_fill = Some(DiscFill { from, key, state: f.to_vec(), at: Instant::now(), vel, sent_at: None });
+    }
+
+    /// Every server frame: while a lossy holder's disc states are missing,
+    /// the others get where the disc is likely to be (its last place moved
+    /// on at the hand's speed), so it doesn't freeze and jump in the hand.
+    /// Only for what others see: the holder gets none, and goals, stats and
+    /// grabs go only by the holder's real states. Each prediction's stamp is
+    /// behind the time it stands for, so the holder's next real state is
+    /// newer and wins.
+    fn fill_disc_gap(&mut self) {
+        if !DISC_FILL.load(std::sync::atomic::Ordering::Relaxed) || !self.arena_level {
+            return;
+        }
+        let a = &self.arena;
+        let live = a.phase == Phase::Playing && a.frozen.is_none() && !a.server_disc;
+        let Some(f) = self.arena.disc_fill.as_ref() else { return };
+        let gap = f.at.elapsed();
+        if !live || gap > FILL_MAX {
+            if gap > FILL_MAX {
+                self.arena.disc_fill = None;
+            }
+            return;
+        }
+        if gap < FILL_AFTER || f.sent_at.is_some_and(|t| t.elapsed() < FILL_EVERY) {
+            return;
+        }
+        // Still the holder, the disc still in their hand.
+        let holder = self.peers.get(&f.from).map(|p| (u32::from(p.generation.unwrap_or(0)) << 16) | p.slot.unwrap_or(usize::MAX) as u32);
+        if holder != Some(self.arena.granted) {
+            self.arena.disc_fill = None;
+            return;
+        }
+        let Some((_, x, y, z)) = msg::disc_transform(&f.state) else { return };
+        let us = gap.as_micros() as f32;
+        let at = |p: i32, v: f32| p + (v * us).round() as i32;
+        let mut d: [u8; 64] = f.state.as_slice().try_into().expect("64");
+        msg::write_disc_transform(&mut d, at(x, f.vel[0]), at(y, f.vel[1]), at(z, f.vel[2]));
+        let stamp = u32::from_le_bytes([d[8], d[9], d[10], d[11]]).wrapping_add((gap - FILL_AFTER).as_micros() as u32);
+        d[8..12].copy_from_slice(&stamp.to_le_bytes());
+        d[24] = (d[24] & 0xf0) | (self.arena.disc_resets & 0xf) as u8;
+        let (from, key) = (f.from, f.key);
+        for (addr, p) in self.peers.iter_mut() {
+            if *addr != from && p.stage == Stage::Joined && p.spawned() {
+                p.t.queue_mailbox(PHYSICS, key, &d);
+            }
+        }
+        if let Some(f) = self.arena.disc_fill.as_mut() {
+            f.sent_at = Some(Instant::now());
+        }
+    }
+
     // ── Match replay ───────────────────────────────────────────────────────
 
     /// Each rules frame: starts the replay when a match begins, writes a
@@ -5534,7 +5705,7 @@ impl Session {
         let players: Vec<replay::PlayerLine> = self
             .tape_roster()
             .into_iter()
-            .map(|(slot, team, p)| replay::PlayerLine { slot, team, name: peer_name(p), stats: std::array::from_fn(|i| p.stats.v[i]) })
+            .map(|(slot, team, p)| replay::PlayerLine { slot, team, name: peer_name(p), stats: std::array::from_fn(|i| p.stats.v[i]), left: false, left_at_s: 0.0 })
             .collect();
         // Cheat check flags: for the post.
         let flagged = self.gear.take_flagged();
@@ -5549,7 +5720,18 @@ impl Session {
             }
         }
         let t = self.tape.as_mut().expect("tape");
-        t.summary.players = players;
+        // Everyone who was in it stays on the list: who's gone keeps their
+        // last stats, marked left if they went before the end.
+        let (at_s, over) = (t.rec.elapsed_s(), phase == Phase::Over);
+        let mut list = players;
+        for old in std::mem::take(&mut t.summary.players) {
+            if !list.iter().any(|p| p.slot == old.slot && p.name == old.name) {
+                let gone = if old.left || old.left_at_s > 0.0 { old } else { replay::PlayerLine { left: !over, left_at_s: at_s, ..old } };
+                list.push(gone);
+            }
+        }
+        list.truncate(64);
+        t.summary.players = list;
         t.score = (self.arena.blue, self.arena.red);
         let last_score = t.last_score.clone();
         // The disc holder, as the server has it.
@@ -6577,6 +6759,41 @@ impl Session {
             self.send_event(EV_RULES_PANEL_1_2, MOD_RULES_PANEL);
         }
         info!(%from, rule = rules::API_NAMES[i], value = self.arena.rules.v[i], "rules set (API)");
+    }
+
+    /// The host's rules were loaded again (`rules-reload`). Everyone gets
+    /// the new balance block (the game takes one mid-session, as it does
+    /// when EchoCombat is first seen). Public matches read their values as
+    /// they go. A private match takes each starting value the host changed
+    /// onto its RULES screen, as if pressed there; rows the host left alone
+    /// keep what the players chose.
+    fn rules_changed(&mut self) {
+        self.rules_gen = super::balance::generation();
+        let joined = self.joined();
+        let waiting: Vec<SocketAddr> = joined.iter().copied().filter(|a| self.balance_wait.contains_key(a)).collect();
+        for a in joined {
+            if !waiting.contains(&a) {
+                self.send_balance(a);
+            }
+        }
+        let new = super::msg::arena_private_rules();
+        let old = std::mem::replace(&mut self.private_defaults, new.clone());
+        if !self.arena.private {
+            info!(lobby = %self.info.lobby, "rules reloaded: a public match takes them as it goes");
+            return;
+        }
+        let mut changed = Vec::new();
+        for i in 0..RULES.len() {
+            if old.v[i] != new.v[i] && self.arena.rules.set(i, new.v[i]) {
+                self.apply_rule(i);
+                changed.push(rules::API_NAMES[i]);
+            }
+        }
+        if !changed.is_empty() {
+            self.send_event(EV_SETTING_CHANGED, MOD_MATCH);
+            self.send_event(EV_RULES_PANEL_1_2, MOD_RULES_PANEL);
+        }
+        info!(lobby = %self.info.lobby, ?changed, "rules reloaded: the host's changes on this private match's RULES screen");
     }
 
     /// Publish rule `i` (setting var and what it drives).
@@ -8573,6 +8790,96 @@ mod server_mute_tests {
             bytes.len() as f64 / 1024.0 / (secs / 60.0),
             path.display()
         );
+    }
+
+    /// The holder's states stop: the others get the disc moved on at the
+    /// hand's speed, stamped older than the holder's next real state; the
+    /// holder gets none; nothing once the holder is heard again.
+    #[test]
+    fn a_held_disc_gap_is_filled_for_the_others() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        s.arena.phase = Phase::Playing;
+        s.arena.server_disc = false;
+        s.arena.granted = 0;
+        s.arena.disc_owner = 0;
+        for addr in &a {
+            let p = s.peers.get_mut(addr).unwrap();
+            p.generation = Some(0);
+            p.stage = Stage::Joined;
+            p.joined_at = Some(Instant::now() - SPAWN_WAIT_MAX - Duration::from_secs(1));
+        }
+        let held = |depth: i32, stamp: u32| {
+            let mut d = disc_state(0, depth, stamp);
+            d[25] = 2;
+            d
+        };
+        let physics = |s: &Session, at: SocketAddr| s.peers[&at].t.queued_mailbox.iter().filter(|(ty, _, _)| *ty == PHYSICS).map(|(_, _, d)| d.clone()).collect::<Vec<_>>();
+        // Moving 1 m/s toward +z: 10 mm in 10 ms.
+        s.on_mailbox(a[0], PHYSICS, 7, &held(0, 1_000_000));
+        s.on_mailbox(a[0], PHYSICS, 7, &held(10, 1_010_000));
+        for addr in &a {
+            s.peers.get_mut(addr).unwrap().t.queued_mailbox.clear();
+        }
+        // No gap yet: nothing extra.
+        s.fill_disc_gap();
+        assert!(physics(&s, a[1]).is_empty());
+        // 60 ms without the holder.
+        s.arena.disc_fill.as_mut().unwrap().at = Instant::now() - Duration::from_millis(60);
+        s.fill_disc_gap();
+        let got = physics(&s, a[1]);
+        assert_eq!(got.len(), 1, "the other player gets a predicted disc");
+        assert!(physics(&s, a[0]).is_empty(), "never the holder");
+        let (_, _, _, depth) = msg::disc_transform(&got[0]).unwrap();
+        assert!((60..=80).contains(&depth), "moved on ~60 mm: {depth}");
+        let stamp = u32::from_le_bytes(got[0][8..12].try_into().unwrap());
+        assert!(stamp > 1_010_000 && stamp < 1_010_000 + 60_000, "older than the holder's next real state: {stamp}");
+        // Again within FILL_EVERY: nothing.
+        s.fill_disc_gap();
+        assert_eq!(physics(&s, a[1]).len(), 1);
+        // The holder is heard again: filling stops.
+        s.on_mailbox(a[0], PHYSICS, 7, &held(70, 1_070_000));
+        s.peers.get_mut(&a[1]).unwrap().t.queued_mailbox.clear();
+        s.fill_disc_gap();
+        assert!(physics(&s, a[1]).is_empty());
+    }
+
+    /// After a centre launch the first grab is a joust only in the middle
+    /// of the map: one in a team's half is not, and plays no joust call.
+    #[test]
+    fn a_joust_is_only_won_in_the_middle() {
+        for (depth, joust) in [(500, true), (-20_000, false), (15_000, false)] {
+            let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+            s.arena.phase = Phase::Playing;
+            s.arena.play_began = Some(Instant::now());
+            s.arena.joust_open = true;
+            s.arena.last_disc = Some((0, 0, depth));
+            s.peers.get_mut(&a[0]).unwrap().generation = Some(0);
+            grab(&mut s, a[0], 0, 1, 0, u32::MAX, true);
+            assert_eq!(s.peers[&a[0]].extra.jousts_won, u32::from(joust), "grab at {depth} mm");
+            assert!(!s.arena.joust_open, "the first grab closes it either way");
+        }
+    }
+
+    /// 2-pointers off: a zone 0 goal (here, no throw seen: a dunk) doesn't
+    /// count and the disc goes on. With a close zone worth 1 it scores 1.
+    #[test]
+    fn two_pointers_off_and_a_close_zone() {
+        use super::super::balance::Scoring;
+        let (mut s, shooter, _) = shot_on_goal(40, 40);
+        s.scoring_for_test = Some(Scoring { two_pointers: false, ..Scoring::default() });
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert!(s.arena.frozen.is_none(), "not a goal: it goes on through");
+        assert_eq!((s.arena.blue, s.arena.red), (0, 0));
+
+        let (mut s, shooter, _) = shot_on_goal(40, 40);
+        s.scoring_for_test = Some(Scoring { two_pointers: false, close_points: 1, close_m: 3.0, ..Scoring::default() });
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert!(s.arena.frozen.is_some(), "a close goal counts");
+        assert_eq!(s.arena.blue, 1, "worth 1");
+
+        let (mut s, shooter, _) = shot_on_goal(40, 40);
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert_eq!(s.arena.blue, 2, "stock: a 2-pointer");
     }
 
     /// A low-ping goalie's save reaches the server before the high-ping

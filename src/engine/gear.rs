@@ -3606,18 +3606,28 @@ fn combat_weapons() -> &'static Value {
 }
 
 /// The weapon settings this server sends (its social block, with the host's changes).
+/// Worked out again after a `rules-reload` (the old copy is kept: a few
+/// hundred KB per reload, which only the host makes).
 fn weapons() -> &'static Value {
-    static W: OnceLock<Value> = OnceLock::new();
-    W.get_or_init(|| {
-        super::msg::captured()
-            .balance
-            .iter()
-            .find(|(l, _)| *l == super::msg::LEVEL_SOCIAL)
-            // As clients get it: this server's base with the host's changes,
-            // so the gear's reach and damage match what players are shown.
-            .and_then(|(_, b)| super::balance::document(&super::balance::apply(b.to_vec()), "mp_weapon_settings"))
-            .unwrap_or_default()
-    })
+    static W: std::sync::RwLock<Option<(u64, &'static Value)>> = std::sync::RwLock::new(None);
+    let generation = super::balance::generation();
+    if let Some((g, w)) = *W.read().expect("weapons")
+        && g == generation
+    {
+        return w;
+    }
+    // As clients get it: this server's base with the host's changes, so the
+    // gear's reach and damage match what players are shown.
+    let blocks = super::msg::blocks();
+    let w: Value = blocks
+        .balance
+        .iter()
+        .find(|(l, _)| *l == super::msg::LEVEL_SOCIAL)
+        .and_then(|(_, b)| super::balance::document(b, "mp_weapon_settings"))
+        .unwrap_or_default();
+    let w: &'static Value = Box::leak(Box::new(w));
+    *W.write().expect("weapons") = Some((generation, w));
+    w
 }
 
 /// Damage-table multiplier for a hit: the weapon is the one whose

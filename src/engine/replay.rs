@@ -743,8 +743,11 @@ pub fn parse_key(k: &str) -> Result<(String, String), String> {
     Ok((id.to_string(), secret.to_string()))
 }
 
+/// The bot's address, as given (`https://host` or `https://host/replays`,
+/// as the bot itself prints it): the upload endpoint, `.../replays`.
 pub fn check_url(u: &str) -> Result<String, String> {
     let u = u.trim().trim_end_matches('/');
+    let u = u.strip_suffix("/replays").unwrap_or(u);
     let local = ["http://127.0.0.1", "http://localhost", "http://[::1]"].iter().any(|p| u.starts_with(p));
     if u.starts_with("https://") || local {
         Ok(u.to_string())
@@ -796,6 +799,10 @@ pub struct PlayerLine {
     /// `stats::Stat` order: points, assists, saves, stuns, possession (s),
     /// steals, shots on goal, interceptions, goals, blocks, catches, passes.
     pub stats: [u32; 12],
+    /// Gone before the match ended (their last stats kept), and when (s
+    /// into the recording).
+    pub left: bool,
+    pub left_at_s: f32,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -1023,11 +1030,14 @@ fn upload(u: &Upload, path: &std::path::Path) -> anyhow::Result<()> {
         match r {
             Ok(_) => return Ok(()),
             // Refused for good: wrong key, revoked, not a valid replay.
-            Err(ureq::Error::Status(code @ (400 | 401 | 403 | 409 | 413 | 422), resp)) => {
+            Err(ureq::Error::Status(code @ (400..=499), resp)) => {
                 let text = resp.into_string().unwrap_or_default();
                 anyhow::bail!("the replay bot refused it ({code}): {}", clip(text, 300));
             }
-            Err(e) => last = e.to_string(),
+            Err(e) => {
+                last = e.to_string();
+                warn!(path = %path.display(), attempt = attempt + 1, error = %last, "replay: upload try failed");
+            }
         }
     }
     anyhow::bail!("the replay bot unreachable: {last}")
@@ -1197,6 +1207,9 @@ pub mod tests {
         assert!(check_url("https://bot.example/").is_ok());
         assert!(check_url("http://127.0.0.1:8080").is_ok());
         assert!(check_url("http://bot.example").is_err(), "plain http off this machine");
+        // As the bot prints it, with or without the endpoint: the same base.
+        assert_eq!(check_url("https://bot.example/replays").unwrap(), "https://bot.example");
+        assert_eq!(check_url("https://bot.example/replays/").unwrap(), "https://bot.example");
     }
 
     /// The vector the bot checks against (any language's HMAC-SHA256 gives it).

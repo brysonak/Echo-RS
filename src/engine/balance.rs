@@ -19,19 +19,46 @@
 //! `{"<file name or 16-hex-digit id>": {partial JSON}}`; each is merged into
 //! that document in every captured block that has it.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
 use tracing::{info, warn};
 
-static CHANGES: OnceLock<Map<String, Value>> = OnceLock::new();
+/// The host's changes and this server's own arena values, as last loaded:
+/// `rules-reload` reads the file again while matches run.
+#[derive(Default)]
+struct Loaded {
+    changes: Map<String, Value>,
+    server_arena: Map<String, Value>,
+}
+static LOADED: RwLock<Option<Arc<Loaded>>> = RwLock::new(None);
+static PATH: RwLock<Option<std::path::PathBuf>> = RwLock::new(None);
 static BASE: OnceLock<Base> = OnceLock::new();
-static SERVER_ARENA: OnceLock<Map<String, Value>> = OnceLock::new();
+/// Moves on each load: everything worked out from the rules (the balance
+/// blocks sent, the public match values, a private match's start) is
+/// worked out again.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn loaded() -> Arc<Loaded> {
+    LOADED.read().expect("rules").clone().unwrap_or_default()
+}
+
+/// Which load of the host's rules is in force.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 
 /// `mp_arena_rules` values only this server has (the launcher's Settings page
 /// shows them with the game's): kept out of what clients get.
-pub const SERVER_ARENA_KEYS: [&str; 10] = [
+pub const SERVER_ARENA_KEYS: [&str; 15] = [
+    // This server's scoring rules (see `ArenaPublic::scoring`).
+    "close_goal_points_public",
+    "close_goal_points_private",
+    "close_goal_distance",
+    "two_point_goals_public",
+    "two_point_goals_private",
     "goalie_ping_advantage_public",
     "goalie_ping_advantage_private",
     "team_only_voice_public",
@@ -47,12 +74,12 @@ pub const SERVER_ARENA_KEYS: [&str; 10] = [
 
 /// One of `SERVER_ARENA_KEYS` as the host set it.
 pub fn server_arena_flag(key: &str) -> Option<bool> {
-    SERVER_ARENA.get()?.get(key)?.as_bool()
+    loaded().server_arena.get(key)?.as_bool()
 }
 
 /// Every one of `SERVER_ARENA_KEYS` the host set, as one object.
 pub fn server_arena() -> Value {
-    Value::Object(SERVER_ARENA.get().cloned().unwrap_or_default())
+    Value::Object(loaded().server_arena.clone())
 }
 
 pub(crate) const ECHOCOMBAT_WEAPONS: &str = include_str!("data/mp_weapon_settings_echocombat.json");
@@ -97,8 +124,32 @@ pub fn set_base(base: Base) {
     let _ = BASE.set(base);
 }
 
-/// Loads the host's changes; call once at startup, before any session.
+/// Loads the host's changes at startup.
 pub fn load(path: &std::path::Path) -> Result<()> {
+    *PATH.write().expect("rules") = Some(path.to_path_buf());
+    let n = read(path)?;
+    info!(file = %path.display(), values = n, "balance changes loaded");
+    Ok(())
+}
+
+/// Reads the host's changes again (`rules-reload`): matches running take
+/// them at once, as far as they can (see `Session::rules_changed`). With no
+/// file given at start, `path` is where to read them from from now on; a
+/// file that's gone means no changes.
+pub fn reload(path: Option<&std::path::Path>) -> Result<usize> {
+    if let Some(p) = path {
+        *PATH.write().expect("rules") = Some(p.to_path_buf());
+    }
+    let Some(path) = PATH.read().expect("rules").clone() else { bail!("no rules file: start with --balance, or name one") };
+    if !path.exists() {
+        *LOADED.write().expect("rules") = Some(Arc::new(Loaded::default()));
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+        return Ok(0);
+    }
+    read(&path)
+}
+
+fn read(path: &std::path::Path) -> Result<usize> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let Value::Object(mut changes) = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))? else {
         bail!("{} is not a JSON object", path.display());
@@ -111,12 +162,12 @@ pub fn load(path: &std::path::Path) -> Result<()> {
             }
         }
     }
-    let _ = SERVER_ARENA.set(server);
-    let n = count_leaves(&Value::Object(changes.clone()));
-    let _ = CHANGES.set(changes);
-    info!(file = %path.display(), values = n, "balance changes loaded");
-    Ok(())
+    let n = count_leaves(&Value::Object(changes.clone())) + server.len();
+    *LOADED.write().expect("rules") = Some(Arc::new(Loaded { changes, server_arena: server }));
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    Ok(n)
 }
+
 
 fn count_leaves(v: &Value) -> usize {
     match v {
@@ -257,8 +308,8 @@ pub fn build(body: &[u8], base: Base, changes: &Map<String, Value>) -> Result<Ve
 /// A captured block as clients get it: on this server's base, with the host's changes.
 pub fn apply(body: Vec<u8>) -> Vec<u8> {
     let base = BASE.get().copied().unwrap_or_default();
-    let empty = Map::new();
-    let changes = CHANGES.get().unwrap_or(&empty);
+    let l = loaded();
+    let changes = &l.changes;
     if !base.echocombat && !base.stock && changes.is_empty() && decode(&body).is_ok_and(|d| d.is_sorted_by_key(|(id, _)| *id as i64)) {
         return body;
     }
@@ -275,8 +326,8 @@ pub fn apply(body: Vec<u8>) -> Vec<u8> {
 /// with the host's changes. A stock game given EchoCombat's tables (its own
 /// tac mods retuned, gear it has no scripts for) broke its tac mod for good.
 pub fn apply_stock(body: Vec<u8>) -> Vec<u8> {
-    let empty = Map::new();
-    let changes = CHANGES.get().unwrap_or(&empty);
+    let l = loaded();
+    let changes = &l.changes;
     match build(&body, Base { stock: true, ..Base::default() }, changes) {
         Ok(b) => b,
         Err(e) => {
@@ -332,11 +383,53 @@ pub struct ArenaPublic {
     /// Points a goal is worth from each scoring zone (`zone_0/1/2_point_value`:
     /// stock 2, 3, 3). See `stats::zone_of` for where the zones are.
     pub zone_points: [u32; 3],
+    /// This server's scoring rules, for public and private matches.
+    pub scoring_public: Scoring,
+    pub scoring_private: Scoring,
+}
+
+/// What a goal is worth by how far out it was thrown from, and which goals
+/// count at all. Host rules this server adds (`SERVER_ARENA_KEYS`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scoring {
+    /// `zone_0/1/2_point_value`.
+    pub zone_points: [u32; 3],
+    /// Goals thrown from within `close_m` of the goal (slam dunks too) are
+    /// worth this (`close_goal_points_public/private`); 0: no close zone,
+    /// they are zone 0 goals as in the stock game.
+    pub close_points: u32,
+    /// `close_goal_distance` (metres, stock 2).
+    pub close_m: f32,
+    /// `two_point_goals_public/private`: off, a zone 0 goal (outside the
+    /// close zone) doesn't count and the disc goes on through, as an own
+    /// goal does with self goaling off.
+    pub two_pointers: bool,
+}
+
+impl Default for Scoring {
+    fn default() -> Self {
+        Self { zone_points: [2, 3, 3], close_points: 0, close_m: 2.0, two_pointers: true }
+    }
+}
+
+impl Scoring {
+    /// Points for a goal thrown from `distance_m` out, or `None` if it
+    /// doesn't count.
+    pub fn points(&self, distance_m: f32) -> Option<u32> {
+        if self.close_points > 0 && distance_m < self.close_m {
+            return Some(self.close_points);
+        }
+        let zone = super::stats::zone_of(distance_m);
+        if zone == 0 && !self.two_pointers {
+            return None;
+        }
+        Some(self.zone_points[zone])
+    }
 }
 
 impl Default for ArenaPublic {
     fn default() -> Self {
-        Self { round_secs: 300.0, pre_match_secs: 45.0, launch_secs: 15.0, mercy_margin: 12, self_goals: false, sudden_death: true, sd_round_secs: 120.0, sd_regulation_over_secs: 0.0, sd_round_over_secs: 5.0, goalie_advantage: false, goalie_window_ms: 150.0, team_voice: false, zone_points: [2, 3, 3] }
+        Self { round_secs: 300.0, pre_match_secs: 45.0, launch_secs: 15.0, mercy_margin: 12, self_goals: false, sudden_death: true, sd_round_secs: 120.0, sd_regulation_over_secs: 0.0, sd_round_over_secs: 5.0, goalie_advantage: false, goalie_window_ms: 150.0, team_voice: false, zone_points: [2, 3, 3], scoring_public: Scoring::default(), scoring_private: Scoring::default() }
     }
 }
 
@@ -359,7 +452,30 @@ impl ArenaPublic {
             goalie_window_ms: f(r, "goalie_ping_window", d.goalie_window_ms, 0.0),
             team_voice: server_arena_flag("team_only_voice_public").unwrap_or(d.team_voice),
             zone_points: [0, 1, 2].map(|z| r.get(format!("zone_{z}_point_value")).and_then(Value::as_u64).map_or(d.zone_points[z], |p| p.clamp(1, 99) as u32)),
+            scoring_public: Scoring::default(),
+            scoring_private: Scoring::default(),
         }
+        .with_scoring(&server_arena())
+    }
+
+    /// This server's scoring rules from its own arena values (`server`).
+    pub fn with_scoring(mut self, server: &Value) -> Self {
+        let num = |k: &str| server.get(k).and_then(Value::as_f64);
+        let close_m = num("close_goal_distance").map_or(2.0, |m| (m as f32).clamp(0.0, 100.0));
+        let side = |s: &str| Scoring {
+            zone_points: self.zone_points,
+            close_points: num(&format!("close_goal_points_{s}")).map_or(0, |p| p.clamp(0.0, 99.0).round() as u32),
+            close_m,
+            two_pointers: server.get(format!("two_point_goals_{s}")).and_then(Value::as_bool).unwrap_or(true),
+        };
+        self.scoring_public = side("public");
+        self.scoring_private = side("private");
+        self
+    }
+
+    /// The scoring rules of a public or private match.
+    pub fn scoring(&self, private: bool) -> Scoring {
+        if private { self.scoring_private } else { self.scoring_public }
     }
 }
 
@@ -367,13 +483,33 @@ impl ArenaPublic {
 mod tests {
     use super::*;
 
+    /// A close zone worth 1 and 2-pointers off: dunks and shots from within
+    /// 2 m score 1, other zone 0 goals don't count, long shots are as before.
+    #[test]
+    fn scoring_rules() {
+        let stock = Scoring::default();
+        assert_eq!((stock.points(0.0), stock.points(5.0), stock.points(10.0), stock.points(60.0)), (Some(2), Some(2), Some(3), Some(3)));
+        let server = serde_json::json!({"close_goal_points_public": 1, "two_point_goals_public": false, "close_goal_distance": 2.0});
+        let a = ArenaPublic::default().with_scoring(&server);
+        let public = a.scoring(false);
+        assert_eq!(public.points(0.0), Some(1), "a slam dunk");
+        assert_eq!(public.points(1.9), Some(1));
+        assert_eq!(public.points(2.0), None, "a 2-pointer: passes through");
+        assert_eq!(public.points(6.9), None);
+        assert_eq!(public.points(7.0), Some(3));
+        assert_eq!(a.scoring(true), Scoring::default(), "private matches: their own keys");
+        // 2-pointers off, no close zone: dunks are 2-pointers too.
+        let only_threes = ArenaPublic::default().with_scoring(&serde_json::json!({"two_point_goals_private": false})).scoring(true);
+        assert_eq!((only_threes.points(0.0), only_threes.points(8.0)), (None, Some(3)));
+    }
+
     fn arena_block() -> Vec<u8> {
-        crate::engine::msg::captured().balance.iter().find(|(l, _)| *l == crate::engine::msg::LEVEL_ARENA).expect("arena").1.clone()
+        crate::engine::msg::blocks().balance.iter().find(|(l, _)| *l == crate::engine::msg::LEVEL_ARENA).expect("arena").1.clone()
     }
 
     #[test]
     fn every_block_lists_its_ids_in_order() {
-        let c = super::super::msg::captured();
+        let c = super::super::msg::blocks();
         for (level, body) in c.balance.iter().chain(&c.balance_stock) {
             // `apply` leaves a block alone without a base or changes: build it as sent.
             let sent = build(body, Base { echocombat: true, medigun: false, stock: false }, &Map::new()).expect("block");
@@ -384,7 +520,7 @@ mod tests {
 
     #[test]
     fn games_without_echocombat_get_todays_stock_tables() {
-        let c = super::super::msg::captured();
+        let c = super::super::msg::blocks();
         for (level, body) in &c.balance_stock {
             let Some(w) = document(body, "mp_weapon_settings") else { continue };
             assert_eq!(w.pointer("/grenade_properties/dot/use_remote_trigger"), Some(&Value::Bool(true)), "level {level:#x}");
@@ -420,7 +556,7 @@ mod tests {
 
     #[test]
     fn decode_encode_round_trips() {
-        for (_, body) in &crate::engine::msg::captured().balance {
+        for (_, body) in &crate::engine::msg::blocks().balance {
             let docs = decode(body).expect("decode");
             assert!(docs.len() >= 8);
             assert_eq!(decode(&encode(&docs)).expect("re-decode"), docs);
@@ -458,7 +594,7 @@ mod tests {
         )
         .expect("json");
         let mut hits = 0;
-        for (_, body) in &crate::engine::msg::captured().balance {
+        for (_, body) in &crate::engine::msg::blocks().balance {
             let out = apply_to(body, &changes).expect("apply");
             if let Some(w) = document(&out, "mp_weapon_settings") {
                 assert_eq!(w["grenade_properties"]["dot"]["radius"], 3.5);
@@ -477,7 +613,7 @@ mod tests {
     }
 
     fn social_block() -> Vec<u8> {
-        crate::engine::msg::captured().balance.iter().find(|(l, _)| *l == crate::engine::msg::LEVEL_SOCIAL).expect("social").1.clone()
+        crate::engine::msg::blocks().balance.iter().find(|(l, _)| *l == crate::engine::msg::LEVEL_SOCIAL).expect("social").1.clone()
     }
 
     #[test]

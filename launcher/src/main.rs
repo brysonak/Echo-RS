@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 
+mod echovrce;
 mod replays;
 mod settings;
 mod tray;
@@ -66,9 +67,35 @@ enum CheatChecks {
     Enforce,
 }
 
+/// How the game servers sign in to EchoVRCE.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+enum SignIn {
+    /// A code approved on echovrce.com with Discord (`--account-file`).
+    Discord,
+    /// A pasted config.json with the account's Discord ID and password.
+    Config,
+}
+
+/// The Discord sign-in the server reads and keeps renewed.
+fn account_path() -> PathBuf {
+    exe_dir().join("echovrce-account.json")
+}
+
+/// Whose the sign-in in the account file is: (name, Discord ID).
+fn account_on_file() -> Option<(String, String)> {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(account_path()).ok()?).ok()?;
+    v.get("refresh_token")?.as_str().filter(|t| !t.is_empty())?;
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    Some((s("username"), s("discord_id")))
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 struct Setup {
+    /// How the game servers sign in. Unset (setups from before): the pasted
+    /// config when there is one, else Discord.
+    #[serde(default)]
+    sign_in: Option<SignIn>,
     /// The pasted config.json (or a bare serverdb URL).
     config_json: String,
     /// Game servers: all of them run, registered and waiting for players.
@@ -132,6 +159,7 @@ fn dark() -> Theme {
 impl Default for Setup {
     fn default() -> Self {
         Self {
+            sign_in: None,
             config_json: String::new(),
             max_games: 4,
             udp_port: 6792,
@@ -171,7 +199,15 @@ enum Parsed {
 }
 
 impl Setup {
+    fn sign_in(&self) -> SignIn {
+        self.sign_in.unwrap_or(if self.config_json.trim().is_empty() { SignIn::Discord } else { SignIn::Config })
+    }
+
     fn parse(&self) -> Parsed {
+        if self.sign_in() == SignIn::Discord {
+            // The server goes to EchoVRCE's token route with the account's session.
+            return if account_on_file().is_some() { Parsed::Ok("ws://g.echovrce.com:80/nevr".into()) } else { Parsed::Empty };
+        }
         let t = self.config_json.trim();
         if t.is_empty() {
             return Parsed::Empty;
@@ -190,6 +226,9 @@ impl Setup {
 
     /// The config's `loginservice_host`: where EchoRelay saves players' loadout changes.
     fn login_url(&self) -> Option<String> {
+        if self.sign_in() == SignIn::Discord {
+            return None;
+        }
         let v: serde_json::Value = serde_json::from_str(self.config_json.trim()).ok()?;
         let s = v.get("loginservice_host")?.as_str()?.trim();
         (!s.is_empty()).then(|| s.to_string())
@@ -231,6 +270,9 @@ impl Setup {
         .collect();
         if let Some(login) = self.login_url() {
             a.extend(["--login-url".into(), login]);
+        }
+        if self.sign_in() == SignIn::Discord {
+            a.extend(["--account-file".into(), account_path().display().to_string()]);
         }
         match self.tunnels() {
             Some(Ok(t)) if !t.is_empty() => {
@@ -275,6 +317,7 @@ impl Setup {
     fn problems(&self) -> Vec<String> {
         let mut p = Vec::new();
         match self.parse() {
+            Parsed::Empty if self.sign_in() == SignIn::Discord => p.push("Sign in with Discord, or paste a config.".into()),
             Parsed::Empty => p.push("Paste your config.".into()),
             Parsed::Bad(e) => p.push(e),
             Parsed::Ok(_) => {}
@@ -613,6 +656,13 @@ fn redact(url: &str) -> String {
     format!("{base}?{}", parts.join("&"))
 }
 
+/// Writes a file whole or not at all (the sign-in: never half a token).
+fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)
+}
+
 fn exe_dir() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."))
 }
@@ -669,6 +719,9 @@ fn setup_path() -> PathBuf {
 
 struct App {
     setup: Setup,
+    /// The game rules the running server last took (`--balance` at start,
+    /// then each "Apply now"): the Rules page offers to apply any change.
+    applied_balance: Option<serde_json::Map<String, serde_json::Value>>,
     shared: Arc<Shared>,
     /// From `--start` / `--hidden` (the launcher restarting after an update):
     /// done on the first frame.
@@ -691,6 +744,9 @@ struct App {
     servers: (Option<Instant>, Option<serde_json::Value>),
     /// The replay bot key this launcher was given, and a link in progress.
     linked: Option<replays::Linked>,
+    /// The Discord sign-in going on, and its cancel switch.
+    sign_in: Arc<Mutex<echovrce::Flow>>,
+    sign_in_cancel: Arc<std::sync::atomic::AtomicBool>,
     link: replays::LinkState,
 }
 
@@ -739,6 +795,7 @@ impl App {
         let args: Vec<String> = std::env::args().skip(1).collect();
         Self {
             setup,
+            applied_balance: None,
             shared,
             autostart: args.iter().any(|a| a == "--start"),
             autohide: args.iter().any(|a| a == "--hidden"),
@@ -755,6 +812,8 @@ impl App {
             playit_help: false,
             servers: (None, None),
             linked: replays::load_key(),
+            sign_in: Default::default(),
+            sign_in_cancel: Default::default(),
             link: Default::default(),
         }
     }
@@ -872,13 +931,14 @@ impl App {
         let _ = std::fs::remove_file(status_path());
         args.extend(["--status-file".into(), status_path().display().to_string()]);
         if !self.setup.balance.is_empty() {
-            let path = exe_dir().join("balance-settings.json");
+            let path = balance_path();
             if let Err(e) = std::fs::write(&path, serde_json::to_string_pretty(&self.setup.balance).unwrap_or_default()) {
                 self.status = format!("Could not write {}: {e}", path.display());
                 return;
             }
             args.extend(["--balance".into(), path.display().to_string()]);
         }
+        self.applied_balance = Some(self.setup.balance.clone());
         self.log.lock().expect("log").clear();
         let log_path = open_log_file();
         if let Some(p) = &log_path {
@@ -900,6 +960,24 @@ impl App {
         self.send_line(&format!("frame-hz {hz}"));
     }
 
+    /// The Rules page's changes to the running server: the file written
+    /// again and read again by the server (`rules-reload`), matches and all.
+    fn apply_rules_live(&mut self) {
+        let path = balance_path();
+        let written = if self.setup.balance.is_empty() {
+            std::fs::remove_file(&path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+        } else {
+            std::fs::write(&path, serde_json::to_string_pretty(&self.setup.balance).unwrap_or_default())
+        };
+        if let Err(e) = written {
+            self.status = format!("Could not write {}: {e}", path.display());
+            return;
+        }
+        self.send_line(&format!("rules-reload {}", path.display()));
+        self.applied_balance = Some(self.setup.balance.clone());
+        self.status = "Rules applied: running matches have them now.".into();
+    }
+
     /// A command line for the running server's stdin.
     fn send_line(&mut self, line: &str) {
         self.shared.send_line(line);
@@ -919,6 +997,11 @@ impl App {
             self.status = n;
         }
     }
+}
+
+/// Where the launcher keeps the game rules it gives the server.
+fn balance_path() -> std::path::PathBuf {
+    exe_dir().join("balance-settings.json")
 }
 
 // ---- Look ---------------------------------------------------------------
@@ -1379,6 +1462,16 @@ fn big_button(text: &str, fill: Color32) -> egui::Button<'static> {
 impl App {
     /// The pasted config.json, checked as it is typed.
     fn config_section(&mut self, ui: &mut egui::Ui) {
+        let mut choice = self.setup.sign_in();
+        segmented(ui, &mut choice, &[(SignIn::Discord, "Sign in with Discord"), (SignIn::Config, "Paste a config")]);
+        if choice != self.setup.sign_in() || self.setup.sign_in.is_none() {
+            self.setup.sign_in = Some(choice);
+        }
+        ui.add_space(6.0);
+        if choice == SignIn::Discord {
+            self.discord_section(ui);
+            return;
+        }
         let s = &mut self.setup;
         field_label(ui, "Backend config", "Paste your EchoVRCE (Nakama) or EchoRelay config.json. The game servers register with its serverdb_host.");
         ui.add(
@@ -1398,6 +1491,68 @@ impl App {
                 ui.label(RichText::new(format!("✔  {}", redact(&u))).color(c_green()).size(13.0));
             }
         }
+    }
+
+    /// Sign in with Discord: a code approved on echovrce.com.
+    fn discord_section(&mut self, ui: &mut egui::Ui) {
+        hint(ui, "Your game servers sign in as your EchoVRCE account: approve a code on echovrce.com with Discord, and the server keeps the sign-in renewed. No password or config needed.");
+        ui.add_space(6.0);
+        let flow = self.sign_in.lock().expect("flow").clone();
+        let busy = matches!(flow, echovrce::Flow::Asking | echovrce::Flow::Waiting { .. });
+        let on_file = account_on_file();
+        ui.horizontal(|ui| {
+            match &on_file {
+                Some((name, _)) => {
+                    ui.label(RichText::new(format!("✔  Signed in{}", if name.is_empty() { String::new() } else { format!(" as {name}") })).color(c_green()));
+                }
+                None => {
+                    ui.label(RichText::new("Not signed in").color(c_muted()));
+                }
+            }
+            if !busy {
+                let label = if on_file.is_some() { "Sign in again" } else { "Sign in with Discord" };
+                if ui.add(big_button(label, c_accent())).on_hover_text("Opens echovrce.com in your browser: sign in with Discord there and approve the code").clicked() {
+                    self.start_sign_in();
+                }
+                if on_file.is_some() && ui.small_button("Sign out").on_hover_text("Forget the sign-in on this PC").clicked() {
+                    let _ = std::fs::remove_file(account_path());
+                    *self.sign_in.lock().expect("flow") = echovrce::Flow::Idle;
+                }
+            }
+        });
+        match &flow {
+            echovrce::Flow::Asking => hint(ui, "Asking EchoVRCE for a code…"),
+            echovrce::Flow::Waiting { code, url, until } => {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Approve this code on echovrce.com:");
+                    ui.label(RichText::new(code).monospace().strong().size(18.0));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Open the page again").clicked() {
+                        echovrce::open(url);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.sign_in_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let left = until.saturating_duration_since(std::time::Instant::now()).as_secs();
+                    hint(ui, &format!("Waiting for the approval ({}:{:02} left)", left / 60, left % 60));
+                });
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            }
+            echovrce::Flow::Failed(e) => {
+                ui.label(RichText::new(format!("🗙  {e}")).color(c_red()));
+            }
+            echovrce::Flow::Done { .. } | echovrce::Flow::Idle => {}
+        }
+    }
+
+    fn start_sign_in(&mut self) {
+        self.sign_in_cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = self.ctx.clone();
+        echovrce::sign_in(self.sign_in.clone(), self.sign_in_cancel.clone(), move || ctx.request_repaint(), move |ok| {
+            write_private(&account_path(), ok.file.as_bytes()).map_err(|e| format!("Couldn't save the sign-in: {e}"))
+        });
     }
 
     /// How players reach this PC: ports opened by the router, or playit.gg.
@@ -2006,12 +2161,24 @@ impl eframe::App for App {
                         match self.page {
                             Page::Home => self.home(ui, live, &problems),
                             Page::Games => self.games(ui, live),
-                            // Locked while the server runs.
+                            // Changed while the server runs: applied with "Apply now".
                             Page::Balance => {
-                                if live {
-                                    hint(ui, "Stop the server to change the balance.");
+                                let pending = live && self.applied_balance.as_ref() != Some(&self.setup.balance);
+                                if pending {
+                                    ui.horizontal(|ui| {
+                                        if ui.add(big_button("Apply now", c_accent())).on_hover_text("Running matches take the changed rules at once: public matches as they go, private ones on their RULES screen.").clicked() {
+                                            self.apply_rules_live();
+                                        }
+                                        hint(ui, "Changed rules: not in the running matches yet.");
+                                    });
+                                } else if live {
+                                    hint(ui, "Changes here can be applied to the running server at once.");
                                 }
-                                ui.add_enabled_ui(!live, |ui| settings::page(ui, &mut self.settings, &mut self.setup.balance));
+                                let before = self.setup.balance.clone();
+                                settings::page(ui, &mut self.settings, &mut self.setup.balance);
+                                if self.setup.balance != before {
+                                    self.save();
+                                }
                             }
                             Page::Settings => self.settings_page(ui, live),
                         }
