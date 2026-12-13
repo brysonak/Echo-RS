@@ -29,7 +29,13 @@ const MAX_ZIP: u64 = 300 * 1024 * 1024;
 const AGENT: &str = "echo-server-launcher";
 
 fn asset_name() -> &'static str {
-    if cfg!(windows) { "echo-rust-server-windows.zip" } else { "echo-rust-server-linux.zip" }
+    if cfg!(windows) {
+        "echo-rust-server-windows.zip"
+    } else if cfg!(target_arch = "aarch64") {
+        "echo-rust-server-linux-arm64.zip"
+    } else {
+        "echo-rust-server-linux.zip"
+    }
 }
 
 /// The only files an update may write.
@@ -285,7 +291,14 @@ mod tests {
     #[test]
     fn each_platform_takes_its_own_zip_and_files() {
         let name = asset_name();
-        assert_eq!(name, if cfg!(windows) { "echo-rust-server-windows.zip" } else { "echo-rust-server-linux.zip" });
+        let want = if cfg!(windows) {
+            "echo-rust-server-windows.zip"
+        } else if cfg!(target_arch = "aarch64") {
+            "echo-rust-server-linux-arm64.zip"
+        } else {
+            "echo-rust-server-linux.zip"
+        };
+        assert_eq!(name, want);
         // A zip carrying both platforms' files (and a settings file).
         let mut buf = std::io::Cursor::new(Vec::new());
         {

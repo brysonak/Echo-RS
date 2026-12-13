@@ -3,6 +3,12 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## Unreleased
+
+### New
+- Releases carry an ARM Linux build too, `echo-rust-server-linux-arm64.zip`
+  (Oracle A1 and other ARM hosts); the launcher on ARM Linux updates from it.
+
 ## 0.6.0 (2026-12-13)
 
 ### Fixed

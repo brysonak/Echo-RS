@@ -6,8 +6,9 @@
 # - Release notes: CHANGELOG.md's `## X.Y.Z` section if you wrote one;
 #   otherwise one is made from the commit messages since the previous
 #   release tag (tools/release_notes.py) and committed to CHANGELOG.md.
-# - Assets: echo-rust-server-windows.zip and echo-rust-server-linux.zip, the
-#   names the launcher's updater looks for (launcher/src/update.rs).
+# - Assets: echo-rust-server-windows.zip, echo-rust-server-linux.zip (x86-64)
+#   and echo-rust-server-linux-arm64.zip (ARM, e.g. Oracle A1 VMs), the names
+#   the launcher's updater looks for (launcher/src/update.rs).
 
 name: Release
 
@@ -27,6 +28,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   LINUX_TARGET: x86_64-unknown-linux-gnu.2.31
+  ARM_TARGET: aarch64-unknown-linux-gnu.2.31
 
 jobs:
   plan:
@@ -130,8 +132,35 @@ jobs:
           name: linux
           path: echo-rust-server-linux.zip
 
+  linux-arm64:
+    needs: [plan, test]
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            launcher
+      - name: Zig (glibc 2.31, so older distros run it)
+        run: pip install ziglang cargo-zigbuild
+      - name: Build
+        run: |
+          cargo zigbuild --release --target "$ARM_TARGET"
+          cd launcher
+          cargo zigbuild --release --target "$ARM_TARGET"
+      - name: Package
+        run: python3 tools/package_release.py linux target/aarch64-unknown-linux-gnu/release/echo-rust-server launcher/target/aarch64-unknown-linux-gnu/release/echo-server-launcher echo-rust-server-linux-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64
+          path: echo-rust-server-linux-arm64.zip
+
   release:
-    needs: [plan, windows, linux]
+    needs: [plan, windows, linux, linux-arm64]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.plan.outputs.version }}
@@ -159,5 +188,5 @@ jobs:
           git push origin "HEAD:${GITHUB_REF_NAME}" || echo "::warning::could not push CHANGELOG.md (branch protection?); the release still has the notes"
       - name: Publish
         run: |
-          gh release create "v$VERSION" assets/echo-rust-server-windows.zip assets/echo-rust-server-linux.zip \
+          gh release create "v$VERSION" assets/echo-rust-server-windows.zip assets/echo-rust-server-linux.zip assets/echo-rust-server-linux-arm64.zip \
             --title "v$VERSION" --notes-file notes.md --target "$GITHUB_SHA"
