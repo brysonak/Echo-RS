@@ -2268,7 +2268,7 @@ impl Session {
                     "slot": p.slot,
                     "name": String::from_utf8_lossy(name),
                     "team": team,
-                    "ping_ms": p.t.rtt_us().map(|u| (u + 500) / 1000),
+                    "ping_ms": p.t.ping_us().map(|u| (u + 500) / 1000),
                     "id": p.xpid.map(|x| crate::sns::XpId { platform: x[0], account: x[1] }.token()),
                     "muted": (!self.muted.is_empty() && self.muted.contains(&p.entrant_id)) || server_muted(p.xpid),
                 })
@@ -4367,7 +4367,7 @@ impl Session {
             self.departed.insert(x, Departed { at: now, team: p.team, stats: p.stats, extra: p.extra, cstats: p.cstats });
         }
         let l = p.t.stats;
-        info!(%addr, slot = p.slot, players = self.player_count(), ping_ms = ?p.t.rtt_us().map(|u| (u + 500) / 1000), loss_pct = format_args!("{:.1}", l.loss_pct()), net_loss_pct = format_args!("{:.1}", l.net_loss_pct()), late = l.mb_late, resends = l.resends, dropped_here = l.bad_mac + l.bad_iv + l.bad_decrypt, "player left");
+        info!(%addr, slot = p.slot, players = self.player_count(), ping_ms = ?p.t.ping_us().map(|u| (u + 500) / 1000), loss_pct = format_args!("{:.1}", l.loss_pct()), net_loss_pct = format_args!("{:.1}", l.net_loss_pct()), late = l.mb_late, resends = l.resends, dropped_here = l.bad_mac + l.bad_iv + l.bad_decrypt, "player left");
         self.last_activity = Instant::now();
     }
 
@@ -4806,13 +4806,13 @@ impl Session {
             let mut b = [0u8; 33];
             b[0] = 1;
             for p in self.peers.values_mut() {
-                if p.stage == Stage::Joined && p.t.rtt_us().is_none() {
+                if p.stage == Stage::Joined && p.t.ping_us().is_none() {
                     debug!(slot = ?p.slot, "no ping samples yet; client shows 0 until one arrives");
                 }
-                if let (Some(s), Some(rtt)) = (p.slot, p.rtt_us()) {
+                if let (Some(s), Some(rtt)) = (p.slot, p.t.ping_us()) {
                     let ms = ((rtt + 500) / 1000).min(999) as u16;
                     b[1 + s * 2..3 + s * 2].copy_from_slice(&ms.to_le_bytes());
-                    debug!(slot = s, rtt_us = rtt, raw_rtt_us = ?p.t.raw_rtt_us(), client_frame_us = p.t.client_frame_us(), samples = p.t.rtt_sample_count(), "measured ping");
+                    debug!(slot = s, ping_us = rtt, floor_us = ?p.t.rtt_us(), raw_rtt_us = ?p.t.raw_rtt_us(), client_frame_us = p.t.client_frame_us(), samples = p.t.rtt_sample_count(), "measured ping");
                     // Link quality every 30 s, for tuning: what the player's
                     // packets to us lose and how unevenly they arrive.
                     if log_links {
@@ -5761,7 +5761,7 @@ impl Session {
                 vel: body.vel,
                 possession: holder == Some(slot),
                 stunned: false,
-                ping: p.t.rtt_us().map_or(0, |u| (u / 1000).min(9999) as u16),
+                ping: p.t.ping_us().map_or(0, |u| (u / 1000).min(9999) as u16),
                 stats: replay::Stats {
                     assists: v(Stat::Assists),
                     blocks: v(Stat::Blocks),

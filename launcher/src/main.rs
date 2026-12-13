@@ -475,7 +475,7 @@ impl Shared {
 
 /// How often the steward asks GitHub for a new release (the launcher also
 /// asks once as it starts).
-const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
+const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// Ask the window to redraw, unless it is hidden to the tray. On Windows a
 /// redraw asked of a hidden window is never delivered, and eframe then polls
@@ -1617,7 +1617,7 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut s.public_ip).desired_width(160.0).hint_text("auto"));
                 ui.end_row();
             }
-            field_label(ui, "Region", "Shown to the backend");
+            field_label(ui, "Region", "One or more, comma-separated; default (public matchmaking) is always included");
             ui.add(egui::TextEdit::singleline(&mut s.region).desired_width(160.0));
             ui.end_row();
         });

@@ -139,7 +139,8 @@ struct Args {
     #[arg(long, env = "ERS_LOGIN_URL")]
     login_url: Option<String>,
 
-    /// Region symbol announced to EchoRelay.
+    /// Region(s) to host for, comma-separated (EchoVRCE: sent as `regions=`,
+    /// with `default`, the public pool, always included).
     #[arg(long, env = "ERS_REGION", default_value = "default")]
     region: String,
 

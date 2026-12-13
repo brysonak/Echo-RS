@@ -3,6 +3,19 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.6.0 (2026-12-13)
+
+### Fixed
+- The ping players see is the fastest measured round trip, as measured.
+  A whole client frame (8-14 ms) was taken off it as well, so players a
+  few ms from the server showed 0. The scoreboard, status file, "player
+  left" lines and replays all use it; lag compensation is unchanged.
+- `--region` takes several regions, comma-separated
+  (`default,Testrust`): each goes in EchoVRCE's `regions=`, with
+  `default` (the public pool) always first and once. A list was sent as
+  one region with an encoded comma.
+- The launcher checks for a new release every 10 minutes (was 30).
+
 ## 0.5.9 (2026-12-13)
 
 ### New

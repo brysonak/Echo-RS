@@ -482,6 +482,15 @@ impl Transport {
         Some(min.saturating_sub(self.client_frame_us()))
     }
 
+    /// The ping players see (scoreboard, status, logs, replays): the
+    /// fastest measured round trip, as measured. The fastest sample's ack
+    /// already went out with almost no wait for the client's next frame;
+    /// taking a whole frame off it as well (`rtt_us`, the lag-compensation
+    /// floor) read ~0 for players a few ms away.
+    pub fn ping_us(&self) -> Option<u32> {
+        self.raw_rtt_us()
+    }
+
     /// The peer's send interval (µs): median gap between its mailbox frames.
     pub fn client_frame_us(&self) -> u32 {
         if self.mb_gaps.len() < 8 {
@@ -886,6 +895,17 @@ mod tests {
             in_seq: 0,
         };
         (Transport::new(&c), Transport::new(&c))
+    }
+
+    #[test]
+    fn the_shown_ping_has_no_frame_taken_off() {
+        // A player ~10 ms away on a 72 Hz headset: acks wait 0-13.9 ms for
+        // its next frame, so samples run 10-24 ms.
+        let (mut t, _) = pair();
+        t.rtt_samples = (0..32u32).map(|i| 10_000 + i * 13_900 / 31).collect();
+        t.mb_gaps = std::iter::repeat_n(13_900u32, 16).collect();
+        assert_eq!(t.rtt_us(), Some(0), "the lag-compensation floor");
+        assert_eq!(t.ping_us(), Some(10_000), "the shown ping");
     }
 
     fn send(tx: &mut Transport, rx: &mut Transport, b: u8) -> usize {

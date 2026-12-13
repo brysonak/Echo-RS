@@ -134,12 +134,17 @@ pub struct Upstreams {
 
 /// Pure: the `regions=` value for `region`, or none for the default one.
 fn regions_param(region: &str) -> Option<String> {
-    let r = region.trim();
-    if r.is_empty() || r.eq_ignore_ascii_case("default") {
-        return None;
+    // One region or several, comma-separated; `default` (the public pool)
+    // always first, once.
+    let enc = |r: &str| -> String { r.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect() };
+    let mut list = vec!["default".to_string()];
+    for r in region.split(',').map(str::trim).filter(|r| !r.is_empty()) {
+        let e = enc(r);
+        if !list.iter().any(|x| x.eq_ignore_ascii_case(&e)) {
+            list.push(e);
+        }
     }
-    let enc: String = r.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-    Some(format!("default,{enc}"))
+    (list.len() > 1).then(|| list.join(","))
 }
 
 impl Upstreams {
@@ -1205,6 +1210,9 @@ fn a_region_goes_in_the_url_with_default() {
     assert_eq!(regions_param(" "), None);
     assert_eq!(regions_param("uk-london"), Some("default,uk-london".into()));
     assert_eq!(regions_param("my region"), Some("default,my%20region".into()));
+    assert_eq!(regions_param("default,Testrust"), Some("default,Testrust".into()));
+    assert_eq!(regions_param(" uk-london , us-east,default,uk-london"), Some("default,uk-london,us-east".into()));
+    assert_eq!(regions_param("Default, ,"), None);
 }
 
 #[cfg(test)]
