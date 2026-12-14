@@ -3,6 +3,25 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.6.4 (2026-12-14)
+
+### Fixed
+- A held disc no longer slides out of a lagging holder's hand and snaps
+  back. When the holder's game goes quiet whole (nearly every held-disc
+  gap in recent public matches), everyone sees their hand frozen, and the
+  disc now stays in it until both move on, as on native. When only the
+  disc's updates are missing, the disc is kept where it sat in the hand the
+  holder's latest pose shows, instead of being moved on at the hand's
+  last speed.
+
+### Logging
+- The 30 s link line (now "link: poor") also tells a player whose states
+  come in clumps from one whose game stalls: `stalls_50ms` and
+  `stalled_ms` count their frames that came 50 ms or more after the one
+  before, and `same_pose_pct` the poses that repeated the one before
+  exactly. It is logged for a player with 10 or more stalls or 10% repeated
+  poses too, not only for loss. The "player left" line has the match totals.
+
 ## 0.6.3 (2026-12-14)
 
 ### Fixed

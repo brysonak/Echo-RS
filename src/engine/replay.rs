@@ -1135,6 +1135,33 @@ pub mod tests {
         }
     }
 
+    /// A player state with these hand offsets (m from the head), the rest
+    /// neutral: for tests elsewhere.
+    pub fn pose_with_hands(l_off: [f32; 3], r_off: [f32; 3]) -> [u8; 64] {
+        let mut w = W { d: [0; 64], at: 128 };
+        let mid = (0.5 * 1023.0f32).round() as u64;
+        for _ in 0..3 {
+            w.put(3, 2);
+            for _ in 0..3 {
+                w.put(mid, 10);
+            }
+        }
+        for _ in 0..3 {
+            w.real(0.0, VEL);
+        }
+        for _ in 0..28 + 64 {
+            w.put(0, 1);
+        }
+        let pi = std::f32::consts::PI;
+        w.real(0.0, (-pi, pi, 1f32.to_radians()));
+        w.real(0.0, (-pi, pi, 1f32.to_radians()));
+        w.real(1.0, (0.0, 1.775, 0.005));
+        for v in l_off.into_iter().chain(r_off) {
+            w.real(v, HAND);
+        }
+        w.d
+    }
+
     /// The disc reader's own layout (`msg::disc_transform`: 19-bit fields
     /// from bit 267, mm with a 250000 bias) decodes the same here.
     #[test]

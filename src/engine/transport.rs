@@ -209,7 +209,17 @@ pub struct LinkStats {
     pub bad_mac: u64,
     pub bad_iv: u64,
     pub bad_decrypt: u64,
+    /// Mailbox frames that came `STALL_GAP` or more after the one before,
+    /// and those gaps' total length (ms): the peer's states arriving in
+    /// clumps, which the others see as freezes and jumps, even with no
+    /// packet lost.
+    pub mb_stalls: u64,
+    pub mb_stall_ms: u64,
 }
+
+/// A gap between two of a peer's mailbox frames this long or longer is a
+/// stall (`LinkStats::mb_stalls`); a frame normally follows in 8-14 ms.
+const STALL_GAP: Duration = Duration::from_millis(50);
 
 impl LinkStats {
     /// The peer's mailbox frames that never arrived, in percent.
@@ -238,6 +248,10 @@ pub struct LinkDelta {
     pub late: u64,
     pub dropped_here: u64,
     pub pkts: u64,
+    /// Frames that came 50 ms or more after the one before, and the time
+    /// those gaps added up to.
+    pub stalls: u64,
+    pub stall_ms: u64,
 }
 
 fn ring_add(f: u16, n: u16) -> u16 {
@@ -415,6 +429,11 @@ impl Transport {
                 self.mb_expect = ring_add(frame, 1);
                 let now = Instant::now();
                 if let Some(prev) = self.last_mb_in.replace(now) {
+                    let gap = now.duration_since(prev);
+                    if gap >= STALL_GAP {
+                        self.stats.mb_stalls += 1;
+                        self.stats.mb_stall_ms += gap.as_millis() as u64;
+                    }
                     if self.mb_gaps.len() >= RTT_SAMPLES {
                         self.mb_gaps.pop_front();
                     }
@@ -626,6 +645,8 @@ impl Transport {
             late: b.mb_late - a.mb_late,
             dropped_here: (b.bad_mac - a.bad_mac) + (b.bad_iv - a.bad_iv) + (b.bad_decrypt - a.bad_decrypt),
             pkts,
+            stalls: b.mb_stalls - a.mb_stalls,
+            stall_ms: b.mb_stall_ms - a.mb_stall_ms,
         }
     }
 
@@ -913,6 +934,20 @@ mod tests {
         let mut out = Vec::new();
         tx.mailbox_now(0x1234, 7, &[b; 16], &mut out);
         out.iter().filter_map(|p| rx.receive(p)).map(|r| r.mailbox.len()).sum()
+    }
+
+    /// A mailbox frame that comes 50 ms or more after the one before is a
+    /// stall, counted with its length; frames close together are not.
+    #[test]
+    fn late_arriving_frames_count_as_stalls() {
+        let (mut tx, mut rx) = pair();
+        send(&mut tx, &mut rx, 1);
+        send(&mut tx, &mut rx, 2);
+        rx.last_mb_in = Some(Instant::now() - Duration::from_millis(120));
+        send(&mut tx, &mut rx, 3);
+        let d = rx.link_window();
+        assert_eq!(d.stalls, 1);
+        assert!((120..200).contains(&d.stall_ms), "stalled {} ms", d.stall_ms);
     }
 
     /// Packets lost on the way show as network loss; frames a game skips

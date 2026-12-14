@@ -409,6 +409,17 @@ struct Peer {
     /// see `echo_bodies`).
     resends_seen: u64,
     lossy_until: Option<Instant>,
+    /// When the player's own pose (`PLAYER_STATE`) last came in: the held
+    /// disc is only filled while it still does (`fill_disc_gap`).
+    pose_at: Option<Instant>,
+    /// The player's own poses (`PLAYER_STATE`) taken in, those exactly the
+    /// same as the one before (past the header: the game sent no new pose,
+    /// its own frame stalled), the last one, and both counts at the last
+    /// 30 s link line.
+    poses: u64,
+    poses_same: u64,
+    pose_prev: Option<Vec<u8>>,
+    poses_logged: (u64, u64),
     /// Combat match totals.
     cstats: CombatStats,
     /// A hand on the payload (the client's touch state).
@@ -451,6 +462,17 @@ struct DiscFill {
     /// Velocity (mm per µs of the holder's own clock) from the two last.
     vel: [f32; 3],
     sent_at: Option<Instant>,
+    /// The hand holding it (right: true) and where the disc sat from that
+    /// hand (m), from the holder's pose at the time: a fill keeps it there.
+    grip: Option<(bool, [f32; 3])>,
+}
+
+/// Where a player's hands are (m), from their last body record and pose.
+fn hand_positions(body: Option<&Vec<u8>>, pose: Option<&Vec<u8>>) -> Option<([f32; 3], [f32; 3])> {
+    let b = super::replay::decode_body(body?)?;
+    let p = super::replay::decode_pose(pose?)?;
+    let at = |o: [f32; 3]| [b.pos[0] + o[0], b.pos[1] + o[1], b.pos[2] + o[2]];
+    Some((at(p.l_off), at(p.r_off)))
 }
 
 /// In-flight gap filling (`fill_flight_gap`): the thrower's states missing
@@ -460,6 +482,14 @@ struct DiscFill {
 const FLIGHT_FILL_MAX: Duration = Duration::from_millis(500);
 /// A player the server resent to counts as on a lossy link this long.
 const LOSSY_HOLD: Duration = Duration::from_secs(5);
+/// A `PLAYER_STATE`'s pose starts here, past its slot, object and stamp
+/// (`replay::decode_pose` reads from bit 128).
+const POSE_FROM: usize = 16;
+/// Percent of a player's poses that repeat the one before, from `same`
+/// of `all`.
+fn same_pct(same: u64, all: u64) -> f32 {
+    if all == 0 { 0.0 } else { same as f32 * 100.0 / all as f32 }
+}
 
 /// The last disc state the thrower sent with the disc flying, and the
 /// server's own flight on from it while their states are missing.
@@ -572,6 +602,11 @@ impl Peer {
             pushed_until: None,
             resends_seen: 0,
             lossy_until: None,
+            pose_at: None,
+            poses: 0,
+            poses_same: 0,
+            pose_prev: None,
+            poses_logged: (0, 0),
             cstats: CombatStats::default(),
             on_payload: false,
             last_stun: None,
@@ -3004,14 +3039,25 @@ impl Session {
         if ty == VOIP && self.is_muted(from) {
             return; // server-muted: nobody hears them
         }
-        if ty == PLAYER_STATE && self.god.is_some() && let Some(p) = self.peers.get_mut(&from) {
-            p.last_state = Some(d.to_vec());
+        if ty == PLAYER_STATE && let Some(p) = self.peers.get_mut(&from) {
+            p.pose_at = Some(Instant::now());
+            p.poses += 1;
+            let pose = d.get(POSE_FROM..).unwrap_or_default();
+            if p.pose_prev.as_deref().is_some_and(|prev| prev == pose) {
+                p.poses_same += 1;
+            } else {
+                p.pose_prev = Some(pose.to_vec());
+            }
+            if self.god.is_some() {
+                p.last_state = Some(d.to_vec());
+            }
         }
         if ty == PHYSICS && self.arena_level {
             self.gear.arena_body(from, d);
             self.speedster_sample(from, d);
         }
-        if self.arena_level && super::replay::rate().is_some() && d.len() == 64 && (ty == PLAYER_STATE || (ty == PHYSICS && d[4..8] == super::gear::BODY_OBJECT))
+        // Kept for replays and for holding a filled disc at the hand.
+        if self.arena_level && d.len() == 64 && (ty == PLAYER_STATE || (ty == PHYSICS && d[4..8] == super::gear::BODY_OBJECT))
             && let Some(p) = self.peers.get_mut(&from)
             && p.slot == Some(usize::from(u16_at(d, 0)))
         {
@@ -4429,7 +4475,7 @@ impl Session {
             self.departed.insert(x, Departed { at: now, team: p.team, stats: p.stats, extra: p.extra, cstats: p.cstats });
         }
         let l = p.t.stats;
-        info!(%addr, slot = p.slot, players = self.player_count(), ping_ms = ?p.t.ping_us().map(|u| (u + 500) / 1000), loss_pct = format_args!("{:.1}", l.loss_pct()), net_loss_pct = format_args!("{:.1}", l.net_loss_pct()), late = l.mb_late, resends = l.resends, dropped_here = l.bad_mac + l.bad_iv + l.bad_decrypt, "player left");
+        info!(%addr, slot = p.slot, players = self.player_count(), ping_ms = ?p.t.ping_us().map(|u| (u + 500) / 1000), loss_pct = format_args!("{:.1}", l.loss_pct()), net_loss_pct = format_args!("{:.1}", l.net_loss_pct()), late = l.mb_late, resends = l.resends, dropped_here = l.bad_mac + l.bad_iv + l.bad_decrypt, stalls_50ms = l.mb_stalls, stalled_ms = l.mb_stall_ms, same_pose_pct = format_args!("{:.1}", same_pct(p.poses_same, p.poses)), "player left");
         self.last_activity = Instant::now();
     }
 
@@ -4895,7 +4941,13 @@ impl Session {
                         // over 1%: frames (as the game counts them) against
                         // packets (that never reached this machine).
                         let d = p.t.link_window();
-                        if d.frame_loss_pct >= 1.0 || d.net_loss_pct >= 1.0 || d.dropped_here > 0 {
+                        let (poses, same) = (p.poses - p.poses_logged.0, p.poses_same - p.poses_logged.1);
+                        p.poses_logged = (p.poses, p.poses_same);
+                        let same_pct = same_pct(same, poses);
+                        // Also in the normal log: a player whose states come
+                        // in clumps (stalls) or whose game keeps sending the
+                        // same pose; both look like lag to the others.
+                        if d.frame_loss_pct >= 1.0 || d.net_loss_pct >= 1.0 || d.dropped_here > 0 || d.stalls >= 10 || same_pct >= 10.0 {
                             info!(
                                 slot = s,
                                 ping_ms = ms,
@@ -4905,7 +4957,11 @@ impl Session {
                                 late = d.late,
                                 dropped_here = d.dropped_here,
                                 pkts = d.pkts,
-                                "link: losing packets (last 30 s)"
+                                stalls_50ms = d.stalls,
+                                stalled_ms = d.stall_ms,
+                                poses,
+                                same_pose_pct = format_args!("{:.1}", same_pct),
+                                "link: poor (last 30 s)"
                             );
                         }
                         let l = p.t.stats;
@@ -5681,7 +5737,15 @@ impl Session {
                 }
             }
         }
-        self.arena.disc_fill = Some(DiscFill { from, key, state: f.to_vec(), at: Instant::now(), vel, sent_at: None });
+        let grip = self.peers.get(&from).and_then(|p| hand_positions(p.tape_body.as_ref(), p.tape_pose.as_ref())).zip(super::replay::decode_body(f)).map(|((l, r), disc)| {
+            let off = |h: [f32; 3]| [disc.pos[0] - h[0], disc.pos[1] - h[1], disc.pos[2] - h[2]];
+            let (ol, or) = (off(l), off(r));
+            let len = |o: [f32; 3]| o[0] * o[0] + o[1] * o[1] + o[2] * o[2];
+            if len(or) <= len(ol) { (true, or) } else { (false, ol) }
+        });
+        // A disc far from both hands is not in one (the pose is stale).
+        let grip = grip.filter(|(_, o)| (o[0] * o[0] + o[1] * o[1] + o[2] * o[2]).sqrt() < 0.5);
+        self.arena.disc_fill = Some(DiscFill { from, key, state: f.to_vec(), at: Instant::now(), vel, sent_at: None, grip });
     }
 
     /// Every server frame: while a lossy holder's disc states are missing,
@@ -5714,11 +5778,30 @@ impl Session {
             self.arena.disc_fill = None;
             return;
         }
+        // Only while the holder's own pose still comes in. When their whole
+        // game goes quiet (109 of 115 held-disc gaps in four public matches,
+        // 2026-12-14), everyone sees their hand frozen: a disc moved on
+        // slid out of the frozen hand and snapped back. Left alone, it stays
+        // in the hand and both move on together, as on native.
+        let f_at = f.at;
+        if !self.peers.get(&f.from).and_then(|p| p.pose_at).is_some_and(|t| t > f_at + FILL_AFTER / 2) {
+            return;
+        }
+        let Some(f) = self.arena.disc_fill.as_ref() else { return };
         let Some((_, x, y, z)) = msg::disc_transform(&f.state) else { return };
-        let us = gap.as_micros() as f32;
-        let at = |p: i32, v: f32| p + (v * us).round() as i32;
         let mut d: [u8; 64] = f.state.as_slice().try_into().expect("64");
-        msg::write_disc_transform(&mut d, at(x, f.vel[0]), at(y, f.vel[1]), at(z, f.vel[2]));
+        // In the hand the holder's pose shows now, where it sat in it; else
+        // moved on at the hand's last speed.
+        let hands = self.peers.get(&f.from).and_then(|p| hand_positions(p.tape_body.as_ref(), p.tape_pose.as_ref()));
+        if let (Some((right, o)), Some((l, r))) = (f.grip, hands) {
+            let h = if right { r } else { l };
+            let mm = |v: f32| (v * 1000.0).round() as i32;
+            msg::write_disc_transform(&mut d, mm(h[0] + o[0]), mm(h[1] + o[1]), mm(h[2] + o[2]));
+        } else {
+            let us = gap.as_micros() as f32;
+            let at = |p: i32, v: f32| p + (v * us).round() as i32;
+            msg::write_disc_transform(&mut d, at(x, f.vel[0]), at(y, f.vel[1]), at(z, f.vel[2]));
+        }
         let stamp = u32::from_le_bytes([d[8], d[9], d[10], d[11]]).wrapping_add((gap - FILL_AFTER).as_micros() as u32);
         d[8..12].copy_from_slice(&stamp.to_le_bytes());
         d[24] = (d[24] & 0xf0) | (self.arena.disc_resets & 0xf) as u8;
@@ -9047,8 +9130,12 @@ mod server_mute_tests {
         // No gap yet: nothing extra.
         s.fill_disc_gap();
         assert!(physics(&s, a[1]).is_empty());
-        // 60 ms without the holder.
+        // 60 ms without the holder's disc, though their pose still comes in.
         s.arena.disc_fill.as_mut().unwrap().at = Instant::now() - Duration::from_millis(60);
+        s.peers.get_mut(&a[0]).unwrap().pose_at = Some(Instant::now() - Duration::from_millis(60));
+        s.fill_disc_gap();
+        assert!(physics(&s, a[1]).is_empty(), "the holder went quiet whole: the disc stays in the frozen hand");
+        s.peers.get_mut(&a[0]).unwrap().pose_at = Some(Instant::now());
         s.fill_disc_gap();
         let got = physics(&s, a[1]);
         assert_eq!(got.len(), 1, "the other player gets a predicted disc");
@@ -9168,6 +9255,54 @@ mod server_mute_tests {
         s.frame += 1;
         s.echo_bodies();
         assert!(queued(&s, a[1], PHYSICS).is_empty(), "once per state");
+    }
+
+    /// A held disc filled while the holder's pose still comes in stays where
+    /// it sat in their hand, wherever the hand has moved.
+    /// A player whose game sends the same pose again (its own frame
+    /// stalled) is counted, apart from the header (the stamp moves on).
+    #[test]
+    fn repeated_poses_are_counted() {
+        let (mut s, a) = smooth_arena();
+        let mut pose = super::super::replay::tests::pose_with_hands([-0.3, -0.4, 0.1], [0.3, -0.4, 0.1]);
+        s.on_mailbox(a[0], PLAYER_STATE, 3, &pose);
+        pose[8] = pose[8].wrapping_add(1); // a new stamp, the same pose
+        s.on_mailbox(a[0], PLAYER_STATE, 3, &pose);
+        let moved = super::super::replay::tests::pose_with_hands([-0.2, -0.4, 0.1], [0.3, -0.4, 0.1]);
+        s.on_mailbox(a[0], PLAYER_STATE, 3, &moved);
+        let p = &s.peers[&a[0]];
+        assert_eq!((p.poses, p.poses_same), (3, 1));
+        assert!((same_pct(p.poses_same, p.poses) - 33.3).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_filled_held_disc_stays_in_the_hand() {
+        let (mut s, a) = smooth_arena();
+        let body = |x: f32| {
+            let mut d = [0u8; 64];
+            d[4..8].copy_from_slice(&super::super::gear::BODY_OBJECT);
+            super::super::replay::encode_body(&mut d, [x, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0; 3]);
+            d.to_vec()
+        };
+        let pose = super::super::replay::tests::pose_with_hands([-0.3, -0.4, 0.1], [0.3, -0.4, 0.1]);
+        s.on_mailbox(a[0], PHYSICS, 3, &body(0.0));
+        s.on_mailbox(a[0], PLAYER_STATE, 3, &pose);
+        // The disc 5 cm in front of the right hand (0.3, 0.6, 0.1).
+        let mut d: [u8; 64] = disc_state(0, 150, 1_000_000).try_into().unwrap();
+        msg::write_disc_transform(&mut d, 300, 600, 150);
+        d[25] = 2;
+        s.on_mailbox(a[0], PHYSICS, 7, &d);
+        assert!(s.arena.disc_fill.as_ref().unwrap().grip.is_some_and(|(right, _)| right), "the right hand");
+        // The holder walks 2 m along x; their disc states don't come.
+        s.on_mailbox(a[0], PHYSICS, 3, &body(2.0));
+        s.on_mailbox(a[0], PLAYER_STATE, 3, &pose);
+        s.arena.disc_fill.as_mut().unwrap().at = Instant::now() - Duration::from_millis(60);
+        clear_queues(&mut s, &a);
+        s.fill_disc_gap();
+        let got = queued(&s, a[1], PHYSICS);
+        assert_eq!(got.len(), 1);
+        let (_, x, y, z) = msg::disc_transform(&got[0]).unwrap();
+        assert!((x - 2300).abs() <= 2 && (y - 600).abs() <= 2 && (z - 150).abs() <= 2, "in the moved hand: {x} {y} {z}");
     }
 
     /// After a centre launch the first grab is a joust only in the middle
