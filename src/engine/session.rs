@@ -4475,7 +4475,7 @@ impl Session {
             self.departed.insert(x, Departed { at: now, team: p.team, stats: p.stats, extra: p.extra, cstats: p.cstats });
         }
         let l = p.t.stats;
-        info!(%addr, slot = p.slot, players = self.player_count(), ping_ms = ?p.t.ping_us().map(|u| (u + 500) / 1000), loss_pct = format_args!("{:.1}", l.loss_pct()), net_loss_pct = format_args!("{:.1}", l.net_loss_pct()), late = l.mb_late, resends = l.resends, dropped_here = l.bad_mac + l.bad_iv + l.bad_decrypt, stalls_50ms = l.mb_stalls, stalled_ms = l.mb_stall_ms, same_pose_pct = format_args!("{:.1}", same_pct(p.poses_same, p.poses)), "player left");
+        info!(%addr, slot = p.slot, players = self.player_count(), ping_ms = ?p.t.ping_us().map(|u| (u + 500) / 1000), loss_pct = format_args!("{:.1}", l.loss_pct()), net_loss_pct = format_args!("{:.1}", l.net_loss_pct()), late = l.mb_late, resends = l.resends, dropped_here = l.bad_mac + l.bad_iv + l.bad_decrypt, stalls_50ms = l.mb_stalls, undecoded = l.undecoded, stalled_ms = l.mb_stall_ms, same_pose_pct = format_args!("{:.1}", same_pct(p.poses_same, p.poses)), "player left");
         self.last_activity = Instant::now();
     }
 
@@ -4833,6 +4833,13 @@ impl Session {
 
     /// Every server frame (`frame_hz()`): server frame message, ping estimates, replication, rules.
     pub fn server_frame(&mut self) {
+        // Mailbox frames held for a reordered one that never came.
+        let held: Vec<(SocketAddr, Vec<_>)> = self.peers.iter_mut().map(|(a, p)| (*a, p.t.release_held())).filter(|(_, m)| !m.is_empty()).collect();
+        for (from, msgs) in held {
+            for m in msgs {
+                self.on_message(from, m, false);
+            }
+        }
         self.frame += 1;
         self.god_expire();
         if self.rules_gen != super::balance::generation() {
@@ -4947,7 +4954,7 @@ impl Session {
                         // Also in the normal log: a player whose states come
                         // in clumps (stalls) or whose game keeps sending the
                         // same pose; both look like lag to the others.
-                        if d.frame_loss_pct >= 1.0 || d.net_loss_pct >= 1.0 || d.dropped_here > 0 || d.stalls >= 10 || same_pct >= 10.0 {
+                        if d.frame_loss_pct >= 1.0 || d.net_loss_pct >= 1.0 || d.dropped_here > 0 || d.stalls >= 10 || d.undecoded > 0 || same_pct >= 10.0 {
                             info!(
                                 slot = s,
                                 ping_ms = ms,
@@ -4958,6 +4965,7 @@ impl Session {
                                 dropped_here = d.dropped_here,
                                 pkts = d.pkts,
                                 stalls_50ms = d.stalls,
+                                undecoded = d.undecoded,
                                 stalled_ms = d.stall_ms,
                                 poses,
                                 same_pose_pct = format_args!("{:.1}", same_pct),

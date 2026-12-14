@@ -23,6 +23,12 @@ const WINDOW: u16 = 511;
 /// A mailbox frame this little behind the last one taken is a late or
 /// repeated one and is dropped; any other frame is taken, however far ahead.
 const MB_STALE: u16 = 64;
+/// A mailbox frame up to this many frames ahead of the one expected is
+/// held for the missing ones (`Transport::mb_held`)...
+const MB_HOLD_AHEAD: u16 = 2;
+/// ...this long at most: packets reordered on the way come within a
+/// millisecond or two of each other; a client frame is 8-14 ms.
+const MB_HOLD: Duration = Duration::from_millis(6);
 /// Client receive buffer is 1264 bytes; leave room for MAC(32), seq, padding,
 /// header and the fragment index words.
 pub const MAX_CHUNK: usize = 1264 - 32 - 8 - 16 - 8 - 4;
@@ -142,6 +148,9 @@ pub struct Transport {
     /// Gaps (µs) between the peer's mailbox frames: its send cadence.
     mb_gaps: VecDeque<u32>,
     last_mb_in: Option<Instant>,
+    /// A mailbox frame that came ahead of the one expected, waiting
+    /// `MB_HOLD` for it: (frame, body, when it came).
+    mb_held: Option<(u16, Vec<u8>, Instant)>,
     parked: BTreeMap<u16, Vec<u8>>,
     fragments: HashMap<(bool, u16), (u16, Vec<Option<Vec<u8>>>)>,
     dstid: u8,
@@ -215,6 +224,9 @@ pub struct LinkStats {
     /// packet lost.
     pub mb_stalls: u64,
     pub mb_stall_ms: u64,
+    /// The peer's records that could not be decoded: deltas on a payload
+    /// this side never got (its frame lost or dropped as late).
+    pub undecoded: u64,
 }
 
 /// A gap between two of a peer's mailbox frames this long or longer is a
@@ -252,6 +264,7 @@ pub struct LinkDelta {
     /// those gaps added up to.
     pub stalls: u64,
     pub stall_ms: u64,
+    pub undecoded: u64,
 }
 
 fn ring_add(f: u16, n: u16) -> u16 {
@@ -298,6 +311,7 @@ impl Transport {
             rtt_fresh: false,
             mb_gaps: VecDeque::with_capacity(RTT_SAMPLES),
             last_mb_in: None,
+            mb_held: None,
             rel_expect: 0,
             mb_expect: 0,
             rel_acked: 0,
@@ -415,35 +429,85 @@ impl Transport {
             // that as old dropped every frame until the ring came round again,
             // freezing the player's body for everyone.
             let behind = ring_ahead(frame, self.mb_expect);
+            let skipped = ring_ahead(self.mb_expect, frame);
             if behind == 0 || behind > MB_STALE {
-                // Frames skipped over never came (or come later, as late).
-                // A jump this far is a stall, not loss: not counted.
-                if self.last_mb_in.is_some() {
-                    let skipped = ring_ahead(self.mb_expect, frame);
-                    if skipped <= MB_STALE {
-                        self.stats.mb_lost += u64::from(skipped);
+                // A frame or two ahead of the one expected: the missing one
+                // may only be late (packets reordered on the way). Its
+                // records are deltas on the frame before, so taking this one
+                // first and dropping the late one would leave every delta
+                // after it undecodable. Hold it a moment for the missing one.
+                if behind != 0 && (1..=MB_HOLD_AHEAD).contains(&skipped) && self.last_mb_in.is_some() {
+                    match self.mb_held.take() {
+                        None => {
+                            self.mb_held = Some((frame, body, Instant::now()));
+                            return Some(out);
+                        }
+                        // A second frame ahead: take both in order.
+                        Some((hf, hb, _)) => {
+                            if ring_ahead(hf, frame) <= MB_STALE {
+                                self.accept_mailbox(hf, &hb, &mut out.mailbox);
+                                self.accept_mailbox(frame, &body, &mut out.mailbox);
+                            } else {
+                                self.accept_mailbox(frame, &body, &mut out.mailbox);
+                                self.accept_mailbox(hf, &hb, &mut out.mailbox);
+                            }
+                            return Some(out);
+                        }
                     }
                 }
-                self.stats.mb_in += 1;
-                self.decode_into(false, &body, &mut out.mailbox);
-                self.mb_expect = ring_add(frame, 1);
-                let now = Instant::now();
-                if let Some(prev) = self.last_mb_in.replace(now) {
-                    let gap = now.duration_since(prev);
-                    if gap >= STALL_GAP {
-                        self.stats.mb_stalls += 1;
-                        self.stats.mb_stall_ms += gap.as_millis() as u64;
+                self.accept_mailbox(frame, &body, &mut out.mailbox);
+                // The frame held for this one comes next.
+                if let Some((hf, hb, _)) = self.mb_held.take() {
+                    if ring_ahead(self.mb_expect, hf) <= MB_STALE {
+                        self.accept_mailbox(hf, &hb, &mut out.mailbox);
+                    } else {
+                        self.stats.mb_late += 1;
                     }
-                    if self.mb_gaps.len() >= RTT_SAMPLES {
-                        self.mb_gaps.pop_front();
-                    }
-                    self.mb_gaps.push_back(now.duration_since(prev).as_micros() as u32);
                 }
             } else {
                 self.stats.mb_late += 1;
             }
         }
         Some(out)
+    }
+
+    /// Takes one mailbox frame as the newest: frames skipped over count
+    /// as lost (unless the jump is a stall), its messages are decoded.
+    fn accept_mailbox(&mut self, frame: u16, body: &[u8], out: &mut Vec<DecodedMessage>) {
+        if self.last_mb_in.is_some() {
+            let skipped = ring_ahead(self.mb_expect, frame);
+            if skipped <= MB_STALE {
+                self.stats.mb_lost += u64::from(skipped);
+            }
+        }
+        self.stats.mb_in += 1;
+        self.decode_into(false, body, out);
+        self.mb_expect = ring_add(frame, 1);
+        let now = Instant::now();
+        if let Some(prev) = self.last_mb_in.replace(now) {
+            let gap = now.duration_since(prev);
+            if gap >= STALL_GAP {
+                self.stats.mb_stalls += 1;
+                self.stats.mb_stall_ms += gap.as_millis() as u64;
+            }
+            if self.mb_gaps.len() >= RTT_SAMPLES {
+                self.mb_gaps.pop_front();
+            }
+            self.mb_gaps.push_back(gap.as_micros() as u32);
+        }
+    }
+
+    /// A mailbox frame held for a missing one before it (`MB_HOLD`): once
+    /// held that long, the missing one counts as lost and this one's
+    /// messages come out. Called every server frame.
+    pub fn release_held(&mut self) -> Vec<DecodedMessage> {
+        let mut out = Vec::new();
+        if self.mb_held.as_ref().is_some_and(|h| h.2.elapsed() >= MB_HOLD)
+            && let Some((f, b, _)) = self.mb_held.take()
+        {
+            self.accept_mailbox(f, &b, &mut out);
+        }
+        out
     }
 
     fn decode_into(&mut self, reliable: bool, frame: &[u8], out: &mut Vec<DecodedMessage>) {
@@ -453,7 +517,10 @@ impl Transport {
             dec.encoded = true;
         }
         let mut scratch = Vec::new();
+        let before = dec.undecoded;
         dec.decode(&frame[8..], &mut scratch);
+        let undecoded = dec.undecoded - before;
+        self.stats.undecoded += undecoded;
         for m in scratch {
             if reliable && m.type_ == crate::engine::msg::RELIABLE_BATCH {
                 unpack_batch(&m.data, out);
@@ -646,6 +713,7 @@ impl Transport {
             dropped_here: (b.bad_mac - a.bad_mac) + (b.bad_iv - a.bad_iv) + (b.bad_decrypt - a.bad_decrypt),
             pkts,
             stalls: b.mb_stalls - a.mb_stalls,
+            undecoded: b.undecoded - a.undecoded,
             stall_ms: b.mb_stall_ms - a.mb_stall_ms,
         }
     }
@@ -934,6 +1002,44 @@ mod tests {
         let mut out = Vec::new();
         tx.mailbox_now(0x1234, 7, &[b; 16], &mut out);
         out.iter().filter_map(|p| rx.receive(p)).map(|r| r.mailbox.len()).sum()
+    }
+
+    /// Mailbox frames that come out of order are put back in order: the
+    /// one ahead waits for the missing one, and nothing is dropped as late.
+    #[test]
+    fn reordered_mailbox_frames_are_taken_in_order() {
+        let (mut tx, mut rx) = pair();
+        let packet = |tx: &mut Transport, b: u8| {
+            let mut out = Vec::new();
+            tx.mailbox_now(0x1234, 7, &[b; 16], &mut out);
+            out.pop().unwrap()
+        };
+        let first = |r: Option<Received>| r.unwrap().mailbox.iter().map(|m| m.data[0]).collect::<Vec<_>>();
+        let (p1, p2, p3) = (packet(&mut tx, 1), packet(&mut tx, 2), packet(&mut tx, 3));
+        assert_eq!(first(rx.receive(&p1)), vec![1]);
+        assert_eq!(first(rx.receive(&p3)), Vec::<u8>::new(), "held for frame 2");
+        assert_eq!(first(rx.receive(&p2)), vec![2, 3]);
+        let d = rx.link_window();
+        assert_eq!((d.late, d.frame_loss_pct), (0, 0.0));
+    }
+
+    /// A frame held for one that never comes is let out after `MB_HOLD`,
+    /// the missing one counted as lost.
+    #[test]
+    fn a_held_frame_is_let_out_when_the_missing_one_never_comes() {
+        let (mut tx, mut rx) = pair();
+        let packet = |tx: &mut Transport, b: u8| {
+            let mut out = Vec::new();
+            tx.mailbox_now(0x1234, 7, &[b; 16], &mut out);
+            out.pop().unwrap()
+        };
+        let (p1, _lost, p3) = (packet(&mut tx, 1), packet(&mut tx, 2), packet(&mut tx, 3));
+        rx.receive(&p1);
+        rx.receive(&p3);
+        assert!(rx.release_held().is_empty(), "not yet");
+        rx.mb_held.as_mut().unwrap().2 -= MB_HOLD;
+        assert_eq!(rx.release_held().iter().map(|m| m.data[0]).collect::<Vec<_>>(), vec![3]);
+        assert_eq!(rx.stats.mb_lost, 1);
     }
 
     /// A mailbox frame that comes 50 ms or more after the one before is a

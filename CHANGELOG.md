@@ -3,6 +3,24 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.6.5 (2026-12-14)
+
+### Fixed
+- Players whose packets arrive out of order no longer freeze and teleport
+  for everyone. The game sends most of a player's updates as changes on
+  their previous one. A frame that came ahead of the one before it was
+  taken at once and the late one dropped, so those changes had nothing to
+  apply to and were thrown away, and one that failed also threw away what
+  the next ones needed: a player on a reordering link could stay frozen for
+  others for half a minute. A frame up to two ahead now waits up to 6 ms
+  for the missing one, the last 8 versions of each update are kept to
+  apply changes to, and a change that can't be applied leaves them as they
+  were.
+
+### Logging
+- `undecoded` in the link and "player left" lines: a player's updates
+  that could not be applied (their base never arrived).
+
 ## 0.6.4 (2026-12-14)
 
 ### Fixed
