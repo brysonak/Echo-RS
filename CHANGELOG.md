@@ -3,6 +3,33 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.6.3 (2026-12-14)
+
+### Fixed
+- A thrown disc no longer stalls and jumps when the thrower's connection
+  drops packets: while their updates are late (up to half a second), the
+  others see it flown on in the server's physics, bounces included, until
+  the thrower's real updates take over again.
+- Fewer stutters for players whose own connection drops packets: each disc
+  update goes out twice, and players on a lossy link get the other
+  players' movement twice, so one lost packet no longer loses an update.
+- After a public match, players whose game was still on its way back to the
+  lobby were disconnected 5 s after the end ("disconnected from server")
+  and their screen stayed black until they restarted. The server now lets
+  them leave on their own, as native does: the session ends once everyone
+  has gone (at most 35 s after the match).
+- A disc whose holder leaves (or goes silent) mid-flight no longer stops
+  dead and shakes against a wall: the server takes it and flies it on in
+  its own physics, bouncing off the arena's walls as native's disc does.
+- The same in the social lobby: a disc or toy whose owner leaves while it
+  moves flies on and bounces off the lobby (all three of its sections)
+  until it comes to rest, instead of freezing in mid-air.
+
+### Changed
+- Combat maps' walls include the celebration rooms they load, and the
+  social lobby has walls now (both its arena and combat sections): blasts
+  in the lobby's combat room stop at walls, as in the Combat maps.
+
 ## 0.6.2 (2026-12-14)
 
 ### New

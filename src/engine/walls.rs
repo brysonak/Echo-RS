@@ -22,23 +22,36 @@ pub struct Walls {
     grid: HashMap<(i32, i32, i32), Vec<u32>>,
 }
 
-/// `level`'s walls, if it is a Combat map or the arena (every surface there,
-/// for telling a disc's bounce from a turn in the air).
+/// `level`'s walls, if it is a Combat map, the social lobby or the arena
+/// (every surface there, for telling a disc's bounce from a turn in the
+/// air). Each with the sections it loads (see `tools/gen_combat_collision.py`).
 pub fn of(level: u64) -> Option<&'static Walls> {
     static DYSON: OnceLock<Walls> = OnceLock::new();
     static COMBUSTION: OnceLock<Walls> = OnceLock::new();
     static FISSION: OnceLock<Walls> = OnceLock::new();
     static GAUSS: OnceLock<Walls> = OnceLock::new();
     static ARENA: OnceLock<Walls> = OnceLock::new();
+    static LOBBY: OnceLock<Walls> = OnceLock::new();
     let (cell, bytes): (&OnceLock<Walls>, &[u8]) = match level {
         LEVEL_DYSON => (&DYSON, include_bytes!("data/combat_dyson_collision.bin")),
         LEVEL_COMBUSTION => (&COMBUSTION, include_bytes!("data/combat_combustion_collision.bin")),
         LEVEL_FISSION => (&FISSION, include_bytes!("data/combat_fission_collision.bin")),
         LEVEL_GAUSS => (&GAUSS, include_bytes!("data/combat_gauss_collision.bin")),
         super::msg::LEVEL_ARENA => (&ARENA, include_bytes!("data/arena_collision.bin")),
+        super::msg::LEVEL_SOCIAL => (&LOBBY, include_bytes!("data/lobby_collision.bin")),
         _ => return None,
     };
     Some(cell.get_or_init(|| Walls::parse(bytes)))
+}
+
+/// What a loose object bounces off on `level`: its solid surfaces only.
+/// The arena's file for `of` also has bodies the disc flies through.
+pub fn solid(level: u64) -> Option<&'static Walls> {
+    static ARENA_SOLID: OnceLock<Walls> = OnceLock::new();
+    if level == super::msg::LEVEL_ARENA {
+        return Some(ARENA_SOLID.get_or_init(|| Walls::parse(include_bytes!("data/arena_solid_collision.bin"))));
+    }
+    of(level)
 }
 
 fn key(p: [f32; 3]) -> (i32, i32, i32) {
@@ -131,6 +144,49 @@ impl Walls {
             }
         }
         false
+    }
+}
+
+impl Walls {
+    /// The first surface along `a + t d` (t in 0..=1): its `t` and unit
+    /// normal, turned to face against `d`.
+    pub fn first_hit(&self, a: [f32; 3], d: [f32; 3]) -> Option<(f32, [f32; 3])> {
+        let b = [a[0] + d[0], a[1] + d[1], a[2] + d[2]];
+        let lo = key(std::array::from_fn(|k| a[k].min(b[k])));
+        let hi = key(std::array::from_fn(|k| a[k].max(b[k])));
+        let mut seen: Vec<u32> = Vec::new();
+        let mut best: Option<(f32, u32)> = None;
+        for x in lo.0..=hi.0 {
+            for y in lo.1..=hi.1 {
+                for z in lo.2..=hi.2 {
+                    let Some(cell) = self.grid.get(&(x, y, z)) else { continue };
+                    for &i in cell {
+                        if seen.contains(&i) {
+                            continue;
+                        }
+                        seen.push(i);
+                        if let Some(t) = hit(&self.tris[i as usize], a, d).filter(|t| (0.0..=1.0).contains(t))
+                            && best.is_none_or(|(bt, _)| t < bt)
+                        {
+                            best = Some((t, i));
+                        }
+                    }
+                }
+            }
+        }
+        let (t, i) = best?;
+        let tri = self.tris[i as usize];
+        let (e1, e2) = ([tri[1][0] - tri[0][0], tri[1][1] - tri[0][1], tri[1][2] - tri[0][2]], [tri[2][0] - tri[0][0], tri[2][1] - tri[0][1], tri[2][2] - tri[0][2]]);
+        let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if l < 1e-9 {
+            return None;
+        }
+        let mut n = n.map(|x| x / l);
+        if n[0] * d[0] + n[1] * d[1] + n[2] * d[2] > 0.0 {
+            n = n.map(|x| -x);
+        }
+        Some((t, n))
     }
 }
 

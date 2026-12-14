@@ -12,6 +12,7 @@ pub mod awards;
 pub mod balance;
 pub mod checks;
 pub mod combat;
+pub mod disc_sim;
 pub mod gear;
 pub mod filter;
 pub mod god;

@@ -877,7 +877,20 @@ level through replicated vars; we sent only state/clock/countdown, over a baseli
   frame of its own to every other player at once (it waited up to a frame). Held discs (state byte 25 = 2) still
   go with the frame, beside the holder's player state. Cost: one extra small packet per flight state per peer.
 
-## Abandoned disc handed to a client (2026-11-17; EXPERIMENT, untested in game, not committed)
+## Abandoned disc: the server simulates it (2026-12-14, replaces the hand-off below)
+
+The hand-off never worked: in every VM log case (2026-12-07/08) the client sent nothing, the server parked the
+disc, and a parked disc against a wall shook. It is gone. Now `Arena::park_disc` starts `disc_sim` from the
+holder's last state (position + velocity, record bits 164/176/188) and the server flies it: no drag,
+restitution 0.5, friction 0.24 (fitted to native netrec-20261120_004239_19372), bounces off `walls::of(level)`.
+A server-flown disc entering a goal does not score (no thrower).
+Lobby too: `props::Entry::release` starts the same physics for an object still moving when its owner leaves or
+goes silent (not the Fury); `walls::solid(LEVEL_SOCIAL)` = mpl_lobby_b2 + mpl_lobby_b_arena + mpl_lobby_b_combat.
+`walls::solid` is solid bodies only (flags 800ef0c4): native's disc bounced off those in 79/80 turns and flew
+through 800ee0c4 bodies 11 times; `walls::of(LEVEL_ARENA)` keeps every body for the bounce-goal check.
+Sections per map come from client LEVELLOAD logs; the war room (loads only sometimes, spans +-225 m) is left out.
+
+## Abandoned disc handed to a client (2026-11-17; REMOVED 2026-12-14)
 
 No server physics and no level geometry: when the disc's holder leaves or goes silent (`DISC_SILENCE`), the server
 first sends another team player's client a `TOUCH_GRANTED` it did not ask for (`Session::delegate_disc`: not held,

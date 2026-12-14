@@ -404,6 +404,11 @@ struct Peer {
     extra: super::stats::ArenaExtra,
     /// Pushed by someone else until then: their speed isn't SPEEDSTER's.
     pushed_until: Option<Instant>,
+    /// Resends to this player at the last check, and until when their link
+    /// counts as losing packets (they get the other players' states twice,
+    /// see `echo_bodies`).
+    resends_seen: u64,
+    lossy_until: Option<Instant>,
     /// Combat match totals.
     cstats: CombatStats,
     /// A hand on the payload (the client's touch state).
@@ -446,6 +451,37 @@ struct DiscFill {
     /// Velocity (mm per µs of the holder's own clock) from the two last.
     vel: [f32; 3],
     sent_at: Option<Instant>,
+}
+
+/// In-flight gap filling (`fill_flight_gap`): the thrower's states missing
+/// this long are filled with the server's physics, for at most this long
+/// after the last real one (a flight is straight lines and fixed bounces, so
+/// it predicts well much further than a hand).
+const FLIGHT_FILL_MAX: Duration = Duration::from_millis(500);
+/// A player the server resent to counts as on a lossy link this long.
+const LOSSY_HOLD: Duration = Duration::from_secs(5);
+
+/// The last disc state the thrower sent with the disc flying, and the
+/// server's own flight on from it while their states are missing.
+struct FlightFill {
+    from: SocketAddr,
+    key: u64,
+    state: [u8; 64],
+    at: Instant,
+    /// The predicted disc (m, m/s) and how far past `at` it stands.
+    p: [f32; 3],
+    v: [f32; 3],
+    ahead: Duration,
+    sent_at: Option<Instant>,
+}
+
+/// The latest disc state forwarded, sent again with the next server frame
+/// (`echo_disc`): one lost packet no longer loses it.
+struct DiscEcho {
+    from: SocketAddr,
+    key: u64,
+    state: Vec<u8>,
+    frame: u64,
 }
 
 static DISC_FILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -534,6 +570,8 @@ impl Peer {
             stats: Stats::default(),
             extra: super::stats::ArenaExtra::default(),
             pushed_until: None,
+            resends_seen: 0,
+            lossy_until: None,
             cstats: CombatStats::default(),
             on_payload: false,
             last_stun: None,
@@ -630,8 +668,17 @@ const EV_SD_CALLED: u64 = 0x0ae9_dc18_2d5a_c591;
 const VAR_OT_ROUND: u64 = 0x06cb_b12f_de97_0676;
 /// Native sits in sudden_death_new_round this long before the team-room walk.
 const SD_NEW_ROUND_SECS: f32 = 5.0;
-/// From a public match's return to lobby to the session's end.
+/// From a public match's return to lobby to the session's end, when
+/// everyone has gone by then.
 const PUBLIC_END_GRACE: Duration = Duration::from_secs(5);
+/// After `PUBLIC_END_GRACE`, how long players still connected get to leave on
+/// their own before the session ends on them. Native never disconnects them:
+/// their games go black, show the menu and load the lobby. Ours ended the
+/// session 5 s after the match whoever was still there (VM, 2026-12-13: 1
+/// or 2 players in every public match end), and a game still on its way
+/// out got "disconnected from server" mid-load and stayed black until
+/// restarted.
+const LEAVE_WAIT: Duration = Duration::from_secs(30);
 /// How long a finished public match waits for someone who joined after it
 /// ended to load in and be sent back to the lobby.
 const LATE_JOIN_GRACE: Duration = Duration::from_secs(20);
@@ -814,12 +861,10 @@ struct Arena {
     parked: Option<(i32, i32, i32)>,
     /// When the holder's last disc state (or its grant) came in.
     disc_heard: Instant,
-    /// The disc's touch entry, from the last grab of it: (object, entry,
-    /// actor bytes). What a grant the server makes on its own must name.
-    disc_touch: Option<(u32, u32, [u8; 8])>,
-    /// The server handed an abandoned disc to another player's client and
-    /// has not heard a disc state from it yet.
-    delegated: bool,
+    /// A parked disc still moving: the server simulates it (position m,
+    /// velocity m/s; see `disc_sim`), and when it last stepped it.
+    sim: Option<([f32; 3], [f32; 3])>,
+    sim_at: Instant,
     /// Match over: send the top awards on the next tick.
     awards_due: bool,
     /// Frames until the stats go out again, out of their 3 s cadence (0:
@@ -839,6 +884,10 @@ struct Arena {
     holder_state: Option<Vec<u8>>,
     /// The holder's disc in a hand, for filling gaps in it: see `fill_disc_gap`.
     disc_fill: Option<DiscFill>,
+    /// The thrown disc, for filling the thrower's gaps: see `fill_flight_gap`.
+    flight_fill: Option<FlightFill>,
+    /// The last forwarded disc state, to send once more: see `echo_disc`.
+    disc_echo: Option<DiscEcho>,
     /// The last grant that took the disc from another player, while that
     /// player's late states are still ordered against it.
     takeover: Option<Takeover>,
@@ -936,14 +985,16 @@ impl Arena {
             frozen: None,
             parked: None,
             disc_heard: Instant::now(),
-            disc_touch: None,
-            delegated: false,
+            sim: None,
+            sim_at: Instant::now(),
             awards_due: false,
             stats_soon: 0,
             disc_resets: 0,
             granted: u32::MAX,
             holder_state: None,
             disc_fill: None,
+            flight_fill: None,
+            disc_echo: None,
             takeover: None,
             goal_flight: 0,
             goal_watch: None,
@@ -1267,10 +1318,19 @@ impl Arena {
     /// The holder went silent or left in play: the server takes the disc
     /// and holds it where the holder last had it, free to grab. The reset
     /// count moves past the holder's, so every client snaps to that place.
+    /// The server takes the disc where it was last seen. Still moving, it
+    /// flies on there in the server's own physics (`disc_sim`), from the
+    /// holder's last state (stepped from when that state came in).
     fn park_disc(&mut self) {
         if let Some(p) = self.last_disc.take() {
             self.parked = Some(p);
         }
+        let moving = self.holder_state.as_deref().and_then(msg::disc_velocity).filter(|v| v.iter().any(|x| x.abs() >= super::disc_sim::REST_SPEED));
+        self.sim = match (self.parked, moving) {
+            (Some((x, y, z)), Some(v)) => Some(([x as f32 / 1000.0, y as f32 / 1000.0, z as f32 / 1000.0], v)),
+            _ => None,
+        };
+        self.sim_at = self.disc_heard;
         self.server_disc = true;
         self.bump_resets();
         self.disc_owner = u32::MAX;
@@ -1857,6 +1917,9 @@ pub struct Session {
     relay_hold: Option<Duration>,
     /// When the held relayed state goes out.
     relay_flush_at: Option<Instant>,
+    /// Each player's latest relayed body and player state since the last
+    /// frame, keyed by (sender, type, object), for `echo_bodies`.
+    body_echo: HashMap<(SocketAddr, u64, u32), (u64, Vec<u8>, u64)>,
     /// When the last server frame went out.
     last_frame_at: Option<Instant>,
     /// Social lobby: the gear show goes out again next frame (native).
@@ -2215,6 +2278,7 @@ impl Session {
             reloaded_at: None,
             relay_hold: None,
             relay_flush_at: None,
+            body_echo: HashMap::new(),
             last_frame_at: None,
             lobby_gear_show_again: false,
             pings_at: Instant::now() + PINGS_EVERY,
@@ -2631,6 +2695,11 @@ impl Session {
 
     fn relay_mailbox(&mut self, from: SocketAddr, ty: u64, key: u64, data: &[u8]) {
         let body_state = is_body_state(ty);
+        // The disc has its own copy (`echo_disc`).
+        let object = data.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4")));
+        if body_state && object != msg::DISC_OBJECT_ID {
+            self.body_echo.insert((from, ty, object), (key, data.to_vec(), self.frame));
+        }
         let mut queued = false;
         for (a, p) in self.peers.iter_mut() {
             if *a != from && p.stage == Stage::Joined && (!body_state || p.spawned()) {
@@ -3016,9 +3085,6 @@ impl Session {
                     // everyone off the server's disc.
                     if holder && self.arena.frozen.is_none() && !self.arena.server_disc {
                         self.arena.disc_heard = Instant::now();
-                        if std::mem::take(&mut self.arena.delegated) {
-                            debug!(slot = owner, "abandoned disc: the player's client took it over and simulates it");
-                        }
                         let mut f = d.to_vec();
                         f[24] = (f[24] & 0xf0) | (self.arena.disc_resets & 0xf) as u8;
                         // In flight it goes out at once, in a packet of its
@@ -3029,8 +3095,10 @@ impl Session {
                         if f[25] & 0xf == 2 {
                             self.relay_mailbox(from, ty, key, &f);
                             self.note_held_disc(from, key, &f);
+                            self.arena.flight_fill = None;
                         } else {
                             self.arena.disc_fill = None;
+                            self.note_flight(from, key, &f);
                             let mut pkts = Vec::new();
                             for (a, p) in self.peers.iter_mut() {
                                 if *a != from && p.stage == Stage::Joined && p.spawned() {
@@ -3042,6 +3110,7 @@ impl Session {
                         if self.tape.is_some() {
                             self.tape_disc = Some(f.clone());
                         }
+                        self.arena.disc_echo = Some(DiscEcho { from, key, state: f.clone(), frame: self.frame });
                         self.arena.holder_state = Some(f);
                     }
                     return;
@@ -3749,8 +3818,6 @@ impl Session {
                 }
                 self.arena.granted = new_owner;
                 self.arena.disc_heard = Instant::now();
-                self.arena.disc_touch = Some((object, entry_id, actor.try_into().expect("8 bytes")));
-                self.arena.delegated = false;
                 // Native (headbutt of the parked disc, 2026-11-16): the server
                 // stops sending its own disc at the grant; the next disc state
                 // the others get is the grantee's, under the new count. Ours
@@ -3806,54 +3873,6 @@ impl Session {
             reply[0x18..0x1a].copy_from_slice(&u16::from(e.generation & 0xf).to_le_bytes());
             self.reliable_to(from, TOUCH_DECLINED, &reply);
         }
-    }
-
-    /// The disc's holder left or went silent while the disc was still in
-    /// play. This server cannot simulate it (no level geometry), but every
-    /// client can: hand it to another player's client with a grant that
-    /// player did not ask for, not held, so it keeps flying and bouncing
-    /// there and everyone else follows that client's disc.
-    ///
-    /// Whether a client takes a grant it did not request is NOT known from
-    /// any recording (native never needs to: its server simulates). If the
-    /// chosen client sends no disc state within `DISC_SILENCE`, the server
-    /// parks the disc as before. False: nobody to hand it to.
-    fn delegate_disc(&mut self, holder: u32) -> bool {
-        let Some((object, entry_id, actor)) = self.arena.disc_touch else { return false };
-        // A player on a team (not a spectator), the best connection first.
-        let Some((to, handle)) = self
-            .peers
-            .iter()
-            .filter(|(_, p)| p.stage == Stage::Joined && (p.team == TEAM_BLUE || p.team == TEAM_ORANGE))
-            .filter_map(|(a, p)| Some((*a, (u32::from(p.generation.unwrap_or(0)) << 16) | p.slot? as u32, p.t.stalled())))
-            .filter(|(_, h, stalled)| *h != holder && !stalled)
-            .min_by_key(|(_, h, _)| h & 0xffff)
-            .map(|(a, h, _)| (a, h))
-        else {
-            return false;
-        };
-        let key = (u64::from(object), entry_id);
-        let generation = ((self.arena.disc_resets + 1) % DISC_COUNTS) as u8;
-        self.arena.disc_resets = u32::from(generation);
-        self.arena.granted = handle;
-        self.arena.disc_heard = Instant::now();
-        self.arena.delegated = true;
-        self.arena.tracker.reset();
-        let e = self.touch.entry(key).or_insert(TouchEntry { owner: u32::MAX, stamp: 0, generation: 0, held: false });
-        e.owner = handle;
-        e.generation = generation;
-        e.held = false;
-        let seq = self.touch_seq.get(&((handle & 0xffff) as usize, u64::from(object))).copied().unwrap_or(0);
-        let mut reply = [0u8; 0x20];
-        reply[0..8].copy_from_slice(&touch_object(object, self.info.level).to_le_bytes());
-        reply[0x08..0x0c].copy_from_slice(&handle.to_le_bytes());
-        reply[0x0c..0x10].copy_from_slice(&entry_id.to_le_bytes());
-        reply[0x10..0x18].copy_from_slice(&actor);
-        reply[0x18..0x1a].copy_from_slice(&u16::from(generation & 0xf).to_le_bytes());
-        reply[0x1a..0x1c].copy_from_slice(&seq.to_le_bytes());
-        self.reliable_to(to, TOUCH_GRANTED, &reply);
-        debug!(from = holder, to = handle, resets = self.arena.disc_resets, "abandoned disc: handed to another player's client to simulate");
-        true
     }
 
     /// Goalie ping advantage (private: the RULES screen's GOALIE PING ADV;
@@ -4499,9 +4518,19 @@ impl Session {
         self.close_cap.is_some()
     }
 
-    /// Whether a finished public match's session is due to end (see `close_at`).
+    /// When a finished match's session ends: `close_at`; but players sent
+    /// back to the lobby who are still connected then get `LEAVE_WAIT` more
+    /// to go on their own (an empty session ends anyway, see `idle_limit`).
+    fn close_due(&self, now: Instant) -> Option<Instant> {
+        let t = self.close_at?;
+        let waiting = self.return_ev.is_some() && now >= t && self.peers.values().any(|p| p.stage == Stage::Joined);
+        Some(if waiting { t + LEAVE_WAIT } else { t })
+    }
+
+    /// Whether a finished public match's session is due to end (see `close_due`).
     pub fn finished(&self) -> bool {
-        self.close_at.is_some_and(|t| Instant::now() >= t)
+        let now = Instant::now();
+        self.close_due(now).is_some_and(|t| now >= t)
     }
 
     pub fn kick(&mut self, entrant: &str) {
@@ -4586,7 +4615,7 @@ impl Session {
             self.map_switch.map(|(_, at)| at),
             self.reloaded_at.map(|t| t + RELOAD_REPLICATION_WAIT + Duration::from_millis(1)),
             self.spectators_since.filter(|_| !self.social && self.close_at.is_none()).map(|t| t + SPECTATORS_ONLY_GRACE),
-            self.close_at,
+            self.close_due(now),
         ];
         times.into_iter().flatten().min()
     }
@@ -4764,6 +4793,9 @@ impl Session {
             self.rules_changed();
         }
         self.fill_disc_gap();
+        self.fill_flight_gap();
+        self.echo_disc();
+        self.echo_bodies();
         // Wire frame word for this server frame (also the mailbox key bucket,
         // as native keys by it); `self.frame` stays the rules frame counter.
         let (frame, now_us) = wire_clock();
@@ -5541,15 +5573,9 @@ impl Session {
                 let silent = self.arena.disc_heard.elapsed();
                 // Free play nobody has touched yet: leave the disc alone.
                 let untouched = holder == u32::MAX && self.arena.phase != Phase::Playing;
-                if !untouched && (gone || silent > DISC_SILENCE) && !self.arena.delegated && self.delegate_disc(holder) {
-                    // Another client simulates it now; if that client
-                    // says nothing either, the server parks it next time.
-                } else if !untouched && (gone || silent > DISC_SILENCE) {
-                    if std::mem::take(&mut self.arena.delegated) {
-                        debug!("abandoned disc: the client it was handed to sent nothing");
-                    }
+                if !untouched && (gone || silent > DISC_SILENCE) {
                     self.arena.park_disc();
-                    debug!(holder, gone, silent_ms = silent.as_millis() as u64, at = ?self.arena.parked, resets = self.arena.disc_resets, "disc holder gone or silent: server holds the disc there");
+                    debug!(holder, gone, silent_ms = silent.as_millis() as u64, at = ?self.arena.parked, moving = ?self.arena.sim.map(|s| s.1), resets = self.arena.disc_resets, "disc holder gone or silent: the server takes the disc and simulates it");
                 }
             }
         }
@@ -5567,6 +5593,10 @@ impl Session {
             self.arena.granted = u32::MAX;
         }
         self.server_disc_was = self.arena.server_disc;
+        // Someone took it, or it went back to a spawn or into a goal.
+        if !self.arena.server_disc || self.arena.frozen.is_some() || self.arena.parked.is_none() {
+            self.arena.sim = None;
+        }
         if self.arena.server_disc {
             let mut d = captured().disc_physics;
             // [8..16]: the state's timestamp (µs, the clients' shared clock).
@@ -5585,6 +5615,16 @@ impl Session {
                 1
             };
             d[24..28].copy_from_slice(&((hi << 4) | (self.arena.disc_resets & 0xf)).to_le_bytes());
+            let mut sim_vel = None;
+            if let Some((p, v)) = self.arena.sim {
+                let now = Instant::now();
+                let dt = if frozen { 0.0 } else { now.saturating_duration_since(self.arena.sim_at).as_secs_f32() };
+                self.arena.sim_at = now;
+                let (p, v) = super::disc_sim::step(super::walls::solid(self.info.level), p, v, dt);
+                self.arena.parked = Some(((p[0] * 1000.0).round() as i32, (p[1] * 1000.0).round() as i32, (p[2] * 1000.0).round() as i32));
+                self.arena.sim = (v != [0.0; 3]).then_some((p, v));
+                sim_vel = Some(v);
+            }
             let (x, y, depth) = match self.arena.frozen.or(self.arena.parked) {
                 Some(p) => p,
                 None => {
@@ -5593,6 +5633,9 @@ impl Session {
                 }
             };
             msg::write_disc_transform(&mut d, x, y, depth);
+            if let Some(v) = sim_vel {
+                msg::write_disc_velocity(&mut d, v);
+            }
             if self.arena.goal_flight > 0 {
                 self.arena.goal_flight -= 1;
                 if let Some(h) = self.arena.holder_state.as_deref().filter(|h| h.len() == d.len()) {
@@ -5687,6 +5730,115 @@ impl Session {
         }
         if let Some(f) = self.arena.disc_fill.as_mut() {
             f.sent_at = Some(Instant::now());
+        }
+    }
+
+    /// A state of the thrower's with the disc flying: kept, to fly on from
+    /// if their next ones are late.
+    fn note_flight(&mut self, from: SocketAddr, key: u64, f: &[u8]) {
+        let (Ok(state), Some((_, x, y, z)), Some(v)) = (<[u8; 64]>::try_from(f), msg::disc_transform(f), msg::disc_velocity(f)) else {
+            self.arena.flight_fill = None;
+            return;
+        };
+        let p = [x as f32 / 1000.0, y as f32 / 1000.0, z as f32 / 1000.0];
+        self.arena.flight_fill = Some(FlightFill { from, key, state, at: Instant::now(), p, v, ahead: Duration::ZERO, sent_at: None });
+    }
+
+    /// Every server frame: while a lossy thrower's disc states are missing,
+    /// the others get the disc flown on in the server's physics (the game's
+    /// own: straight lines, its bounces off the level), so a thrown disc
+    /// doesn't stall and jump. As the held-disc fill: only for what others
+    /// see (not the thrower; goals, stats and grabs go by real states), each
+    /// prediction stamped behind the time it stands for so the thrower's
+    /// next real state wins, and only while that player still owns it.
+    fn fill_flight_gap(&mut self) {
+        if !DISC_FILL.load(std::sync::atomic::Ordering::Relaxed) || !self.arena_level {
+            return;
+        }
+        let a = &self.arena;
+        let live = a.phase == Phase::Playing && a.frozen.is_none() && !a.server_disc;
+        let Some(f) = self.arena.flight_fill.as_ref() else { return };
+        let gap = f.at.elapsed();
+        if !live || gap > FLIGHT_FILL_MAX {
+            self.arena.flight_fill = None;
+            return;
+        }
+        if gap < FILL_AFTER || f.sent_at.is_some_and(|t| t.elapsed() < FILL_EVERY) {
+            return;
+        }
+        let owner = self.peers.get(&f.from).map(|p| (u32::from(p.generation.unwrap_or(0)) << 16) | p.slot.unwrap_or(usize::MAX) as u32);
+        if owner != Some(self.arena.granted) {
+            self.arena.flight_fill = None;
+            return;
+        }
+        let walls = super::walls::solid(self.info.level);
+        let Some(f) = self.arena.flight_fill.as_mut() else { return };
+        // On from the last prediction (steps of at most `disc_sim::MAX_STEP`).
+        while f.ahead < gap {
+            let dt = (gap - f.ahead).min(Duration::from_secs_f32(super::disc_sim::MAX_STEP));
+            (f.p, f.v) = super::disc_sim::step(walls, f.p, f.v, dt.as_secs_f32());
+            f.ahead += dt;
+        }
+        let mut d = f.state;
+        msg::write_disc_transform(&mut d, (f.p[0] * 1000.0).round() as i32, (f.p[1] * 1000.0).round() as i32, (f.p[2] * 1000.0).round() as i32);
+        msg::write_disc_velocity(&mut d, f.v);
+        let stamp = u32::from_le_bytes([d[8], d[9], d[10], d[11]]).wrapping_add((gap - FILL_AFTER).as_micros() as u32);
+        d[8..12].copy_from_slice(&stamp.to_le_bytes());
+        d[24] = (d[24] & 0xf0) | (self.arena.disc_resets & 0xf) as u8;
+        f.sent_at = Some(Instant::now());
+        let (from, key) = (f.from, f.key);
+        for (addr, p) in self.peers.iter_mut() {
+            if *addr != from && p.stage == Stage::Joined && p.spawned() {
+                p.t.queue_mailbox(PHYSICS, key, &d);
+            }
+        }
+    }
+
+    /// Every server frame: the disc state forwarded since the last frame
+    /// goes out once more, with this frame, to everyone it went to. A copy
+    /// whose first got through is the same state (not newer) and changes
+    /// nothing; one whose first was lost stands in for it, so a viewer's
+    /// lost packet doesn't make the disc skip.
+    fn echo_disc(&mut self) {
+        let Some(e) = self.arena.disc_echo.take_if(|e| self.frame > e.frame) else { return };
+        if self.arena.frozen.is_some() || self.arena.server_disc {
+            return;
+        }
+        for (addr, p) in self.peers.iter_mut() {
+            if *addr != e.from && p.stage == Stage::Joined && p.spawned() {
+                p.t.queue_mailbox(PHYSICS, e.key, &e.state);
+            }
+        }
+    }
+
+    /// Every server frame: players whose link is losing packets (the server
+    /// had to resend to them within `LOSSY_HOLD`) get each other player's
+    /// latest body and player state once more, with this frame. As with
+    /// the disc, a copy of a state that got through changes nothing; one
+    /// whose first was lost stands in for it, so the others don't stutter
+    /// for them. Only to lossy links: everyone's states twice to everyone
+    /// would double the server's largest traffic.
+    fn echo_bodies(&mut self) {
+        let now = Instant::now();
+        for p in self.peers.values_mut() {
+            let r = p.t.stats.resends;
+            if r > p.resends_seen {
+                p.lossy_until = Some(now + LOSSY_HOLD);
+            }
+            p.resends_seen = r;
+        }
+        if self.body_echo.is_empty() {
+            return;
+        }
+        let frame = self.frame;
+        let due: Vec<((SocketAddr, u64, u32), (u64, Vec<u8>, u64))> = self.body_echo.iter().filter(|(_, v)| v.2 < frame).map(|(k, v)| (*k, v.clone())).collect();
+        for ((from, ty, object), (key, data, _)) in due {
+            self.body_echo.remove(&(from, ty, object));
+            for (addr, p) in self.peers.iter_mut() {
+                if *addr != from && p.stage == Stage::Joined && p.spawned() && p.lossy_until.is_some_and(|t| now < t) {
+                    p.t.queue_mailbox(ty, key, &data);
+                }
+            }
         }
     }
 
@@ -7360,7 +7512,7 @@ mod server_mute_tests {
     use super::*;
     use crate::engine::transport::SessionCrypto;
 
-    fn joined_peer(entrant: Uuid) -> Peer {
+    pub(super) fn joined_peer(entrant: Uuid) -> Peer {
         let c = SessionCrypto {
             out_flags: 0,
             out_aes: [0; 32],
@@ -7746,7 +7898,7 @@ mod server_mute_tests {
     }
 
     /// A finished public match ends its session a little after everyone is
-    /// sent back to the lobby, whoever is still connected.
+    /// sent back to the lobby.
     #[test]
     fn a_finished_public_match_ends_its_session() {
         let info = SessionInfo { lobby: Uuid::nil(), mode: 0, level: msg::LEVEL_SOCIAL };
@@ -7755,6 +7907,35 @@ mod server_mute_tests {
         s.public_match_over();
         assert!(!s.finished(), "the grace first");
         s.close_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(s.finished());
+    }
+
+    /// Players sent back to the lobby but still connected at the end of the
+    /// grace are not disconnected: they get `LEAVE_WAIT` to leave on their
+    /// own, and the server wakes for that, not at once over and over.
+    #[test]
+    fn players_still_leaving_are_not_disconnected_at_the_grace() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: 0, level: msg::LEVEL_ARENA };
+        let mut s = Session::new(info, 1);
+        let addr: SocketAddr = "10.0.0.5:6794".parse().unwrap();
+        s.peers.insert(addr, server_mute_tests::joined_peer(Uuid::from_u128(5)));
+        s.return_ev = Some(vec![7; 4]);
+        let ended = Instant::now() - Duration::from_millis(1);
+        s.close_at = Some(ended);
+        assert!(!s.finished(), "still leaving: not kicked");
+        let now = Instant::now();
+        assert_eq!(s.close_due(now), Some(ended + LEAVE_WAIT));
+        assert!(s.next_deadline(now).is_some_and(|t| t > now), "no busy wake");
+        // Past the wait: the session ends on whoever is left.
+        s.close_at = Some(Instant::now() - LEAVE_WAIT - Duration::from_millis(1));
+        assert!(s.finished());
+        // Gone: due at the grace as before.
+        s.peers.clear();
+        s.close_at = Some(ended);
+        assert!(s.finished());
+        // No lobby event was sent (nothing to leave for): no wait.
+        s.peers.insert(addr, server_mute_tests::joined_peer(Uuid::from_u128(5)));
+        s.return_ev = None;
         assert!(s.finished());
     }
 
@@ -8886,6 +9067,109 @@ mod server_mute_tests {
         assert!(physics(&s, a[1]).is_empty());
     }
 
+    fn smooth_arena() -> (Session, Vec<SocketAddr>) {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE), (2, TEAM_ORANGE)]);
+        s.arena.phase = Phase::Playing;
+        s.arena.server_disc = false;
+        s.arena.granted = 0;
+        s.arena.disc_owner = 0;
+        for addr in &a {
+            let p = s.peers.get_mut(addr).unwrap();
+            p.generation = Some(0);
+            p.stage = Stage::Joined;
+            p.joined_at = Some(Instant::now() - SPAWN_WAIT_MAX - Duration::from_secs(1));
+        }
+        (s, a)
+    }
+
+    fn queued(s: &Session, at: SocketAddr, ty: u64) -> Vec<Vec<u8>> {
+        s.peers[&at].t.queued_mailbox.iter().filter(|(t, _, _)| *t == ty).map(|(_, _, d)| d.clone()).collect()
+    }
+
+    fn clear_queues(s: &mut Session, a: &[SocketAddr]) {
+        for addr in a {
+            s.peers.get_mut(addr).unwrap().t.queued_mailbox.clear();
+        }
+    }
+
+    /// The thrower's states stop while the disc flies: the others get it
+    /// flown on in the server's physics at its velocity, stamped older than
+    /// the thrower's next real state; the thrower gets none; it stops when
+    /// the thrower is heard again or someone else has the disc.
+    #[test]
+    fn a_thrown_disc_gap_is_flown_on_for_the_others() {
+        let (mut s, a) = smooth_arena();
+        // Thrown from the middle at 10 m/s toward +z (open air there).
+        let mut d: [u8; 64] = disc_state(0, 0, 1_000_000).try_into().unwrap();
+        d[25] = 0;
+        msg::write_disc_velocity(&mut d, [0.0, 0.0, 10.0]);
+        s.on_mailbox(a[0], PHYSICS, 7, &d);
+        clear_queues(&mut s, &a);
+        s.fill_flight_gap();
+        assert!(queued(&s, a[1], PHYSICS).is_empty(), "no gap yet");
+        s.arena.flight_fill.as_mut().unwrap().at = Instant::now() - Duration::from_millis(60);
+        s.fill_flight_gap();
+        let got = queued(&s, a[1], PHYSICS);
+        assert_eq!(got.len(), 1, "the others get the disc flown on");
+        assert!(queued(&s, a[0], PHYSICS).is_empty(), "never the thrower");
+        let (_, x, _, depth) = msg::disc_transform(&got[0]).unwrap();
+        assert!((590..=640).contains(&depth) && x == 0, "~600 mm on in 60 ms: {depth}");
+        assert_eq!(msg::disc_velocity(&got[0]), Some([0.0, 0.0, 10.0]));
+        let stamp = u32::from_le_bytes(got[0][8..12].try_into().unwrap());
+        assert!(stamp > 1_000_000 && stamp < 1_060_000, "older than the thrower's next: {stamp}");
+        // Someone caught it: no more filling.
+        s.arena.granted = 1;
+        clear_queues(&mut s, &a);
+        s.arena.flight_fill.as_mut().unwrap().sent_at = None;
+        s.fill_flight_gap();
+        assert!(queued(&s, a[1], PHYSICS).is_empty() && s.arena.flight_fill.is_none());
+    }
+
+    /// Each forwarded disc state goes out once more with the next frame, to
+    /// everyone but its sender; not when a newer one came in meanwhile.
+    #[test]
+    fn the_disc_state_is_sent_twice() {
+        let (mut s, a) = smooth_arena();
+        let mut d: [u8; 64] = disc_state(0, 100, 1_000_000).try_into().unwrap();
+        d[25] = 0;
+        s.on_mailbox(a[0], PHYSICS, 7, &d);
+        clear_queues(&mut s, &a);
+        s.echo_disc();
+        assert!(queued(&s, a[1], PHYSICS).is_empty(), "not in the frame it came in");
+        s.frame += 1;
+        s.echo_disc();
+        assert_eq!(queued(&s, a[1], PHYSICS).len(), 1);
+        assert_eq!(queued(&s, a[2], PHYSICS).len(), 1);
+        assert!(queued(&s, a[0], PHYSICS).is_empty(), "not to the thrower");
+        let (_, _, _, depth) = msg::disc_transform(&queued(&s, a[1], PHYSICS)[0]).unwrap();
+        assert_eq!(depth, 100, "the same state");
+        clear_queues(&mut s, &a);
+        s.frame += 1;
+        s.echo_disc();
+        assert!(queued(&s, a[1], PHYSICS).is_empty(), "once only");
+    }
+
+    /// A player the server has had to resend to gets the others' latest
+    /// body states once more each frame; a clean link doesn't.
+    #[test]
+    fn lossy_links_get_body_states_twice() {
+        let (mut s, a) = smooth_arena();
+        s.peers.get_mut(&a[1]).unwrap().t.stats.resends = 3;
+        let mut body = [0u8; 64];
+        body[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        s.relay_mailbox(a[0], PHYSICS, 9, &body);
+        clear_queues(&mut s, &a);
+        s.frame += 1;
+        s.echo_bodies();
+        assert_eq!(queued(&s, a[1], PHYSICS), vec![body.to_vec()], "the lossy link gets it again");
+        assert!(queued(&s, a[2], PHYSICS).is_empty(), "a clean link doesn't");
+        assert!(queued(&s, a[0], PHYSICS).is_empty(), "nor its sender");
+        clear_queues(&mut s, &a);
+        s.frame += 1;
+        s.echo_bodies();
+        assert!(queued(&s, a[1], PHYSICS).is_empty(), "once per state");
+    }
+
     /// After a centre launch the first grab is a joust only in the middle
     /// of the map: one in a team's half is not, and plays no joust call.
     #[test]
@@ -9011,6 +9295,43 @@ mod arena_profile_tests {
 #[cfg(test)]
 mod arena_end_tests {
     use super::*;
+
+
+    /// The holder leaves with the disc flying: the server takes it and flies
+    /// it on from the holder's last state, at that state's velocity. A disc
+    /// at rest is only held where it was.
+    #[test]
+    fn an_abandoned_disc_flies_on_in_the_server_physics() {
+        let mut a = Arena::new(1, false);
+        a.server_disc = false;
+        a.last_disc = Some((1000, 2000, 3000));
+        let mut last = captured().disc_physics;
+        msg::write_disc_transform(&mut last, 1000, 2000, 3000);
+        msg::write_disc_velocity(&mut last, [4.0, -1.5, 8.25]);
+        a.holder_state = Some(last.to_vec());
+        a.park_disc();
+        assert!(a.server_disc);
+        assert_eq!(a.parked, Some((1000, 2000, 3000)));
+        assert_eq!(a.sim, Some(([1.0, 2.0, 3.0], [4.0, -1.5, 8.25])));
+        // Still: no simulation.
+        let mut b = Arena::new(1, false);
+        b.server_disc = false;
+        b.last_disc = Some((5, 6, 7));
+        b.holder_state = Some(captured().disc_physics.to_vec());
+        b.park_disc();
+        assert_eq!((b.parked, b.sim), (Some((5, 6, 7)), None));
+    }
+
+    #[test]
+    fn disc_velocity_round_trips_in_32nds_of_a_metre_per_second() {
+        let mut d = captured().disc_physics;
+        assert_eq!(msg::disc_velocity(&d), Some([0.0; 3]), "the template is at rest");
+        msg::write_disc_velocity(&mut d, [12.5, -3.03125, 47.0]);
+        assert_eq!(msg::disc_velocity(&d), Some([12.5, -3.03125, 47.0]));
+        assert_eq!(msg::disc_transform(&d), msg::disc_transform(&captured().disc_physics), "position untouched");
+        msg::write_disc_velocity(&mut d, [100.0, -100.0, 0.0]);
+        assert_eq!(msg::disc_velocity(&d), Some([79.96875, -48.0, 0.0]), "clamped to the field");
+    }
 
     /// Time up while a player's client flies the disc: the server pins it and
     /// moves the reset count on, so the holder's client snaps to the pin too.

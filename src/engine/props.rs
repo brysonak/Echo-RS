@@ -434,15 +434,38 @@ struct Entry {
     owner: Option<SocketAddr>,
     /// When that client last sent it.
     heard: Option<Instant>,
+    /// No client's, still moving: the server flies it (position m,
+    /// velocity m/s, last stepped), as `disc_sim`.
+    sim: Option<([f32; 3], [f32; 3], Instant)>,
 }
 
 impl Entry {
-    /// No client's any more: at rest where it was last reported.
+    /// No client's any more: where it was last reported, at rest, or still
+    /// moving at its last velocity in the server's physics.
     fn release(&mut self) {
         self.owner = None;
-        set_bit(&mut self.record, ASLEEP, true);
         set_bit(&mut self.record, HELD, false);
         set_bit(&mut self.record, EXCLUSIVE, false);
+        let v = velocity(&self.record).map(|x| x as f32);
+        let moving = v.iter().map(|x| x * x).sum::<f32>().sqrt() >= super::disc_sim::REST_SPEED;
+        self.sim = moving.then(|| (position(&self.record).map(|x| x as f32), v, Instant::now()));
+        if !moving {
+            set_velocity(&mut self.record, [0.0; 3]);
+        }
+        set_bit(&mut self.record, ASLEEP, !moving);
+    }
+
+    /// One step of a released object's flight: off the lobby's surfaces,
+    /// then asleep where it stops.
+    fn fly(&mut self, now: Instant) {
+        let Some((p, v, at)) = self.sim else { return };
+        let dt = now.saturating_duration_since(at).as_secs_f32();
+        let (p, v) = super::disc_sim::step(super::walls::solid(super::msg::LEVEL_SOCIAL), p, v, dt);
+        set_position(&mut self.record, p.map(f64::from));
+        set_velocity(&mut self.record, v.map(f64::from));
+        let stopped = v == [0.0; 3];
+        set_bit(&mut self.record, ASLEEP, stopped);
+        self.sim = (!stopped).then_some((p, v, now));
     }
 }
 
@@ -497,7 +520,7 @@ impl Props {
     pub fn new() -> Self {
         let sets = baselines()
             .iter()
-            .map(|(id, key_base, d)| Set { id: *id, key_base: *key_base, entries: records(d).into_iter().map(|record| Entry { record, owner: None, heard: None }).collect() })
+            .map(|(id, key_base, d)| Set { id: *id, key_base: *key_base, entries: records(d).into_iter().map(|record| Entry { record, owner: None, heard: None, sim: None }).collect() })
             .collect();
         let mut p = Self { sets, pilot: None, flight: None, fury_home: [0.0; 3], vars: Vec::new(), vars_changed: false, qc: QuarterCourt::default(), qc_holder: None };
         p.fury_home = p.entry(FURY).map_or([0.0; 3], |e| position(&e.record));
@@ -601,9 +624,10 @@ impl Props {
         (&self.vars, changed)
     }
 
-    /// The Fury is moving: its state should go out every few frames.
+    /// The Fury or a released object is moving: their state should go out
+    /// every few frames.
     pub fn active(&self) -> bool {
-        self.flight.is_some()
+        self.flight.is_some() || self.sets.iter().flat_map(|s| &s.entries).any(|e| e.sim.is_some())
     }
 
     /// Fly the Fury (call every server frame).
@@ -614,6 +638,13 @@ impl Props {
     /// keeps turning, slowing down, then sleeps.
     pub fn step(&mut self, now: Instant) {
         self.qc_step(now);
+        // Released objects still moving (the Fury flies its own way below).
+        for s in &mut self.sets {
+            let fury_set = s.id == FURY_SET;
+            for e in s.entries.iter_mut().filter(|e| e.owner.is_none() && !(fury_set && entry_of(&e.record) == FURY)) {
+                e.fly(now);
+            }
+        }
         let held = self.entry(FURY_CONTROLLER).filter(|c| c.owner.is_some() && bit(&c.record, HELD)).map(|c| (c.owner, rotation(&c.record)));
         // The engine stops with the hand that started it.
         if self.pilot.is_some() && held.map(|h| h.0) != Some(self.pilot) {
@@ -700,8 +731,9 @@ impl Props {
                     e.record = record;
                     e.owner = Some(from);
                     e.heard = now;
+                    e.sim = None;
                 }
-                None => set.entries.push(Entry { record, owner: Some(from), heard: now }),
+                None => set.entries.push(Entry { record, owner: Some(from), heard: now, sim: None }),
             }
         }
     }
@@ -825,6 +857,40 @@ mod tests {
         assert_eq!(sent.len(), all);
         let back = sent.iter().find(|x| entry_of(x) == entry_of(&r)).expect("entry");
         assert!(bit(back, ASLEEP) && !bit(back, HELD));
+    }
+
+    /// Its owner leaves while it flies: the server flies it on, off the
+    /// lobby's walls (never through one), and it stops being sent asleep.
+    #[test]
+    fn a_released_object_flies_on_off_the_lobby_walls() {
+        let w = super::super::walls::solid(super::super::msg::LEVEL_SOCIAL).expect("lobby walls");
+        let mut p = Props::new();
+        let mut r = records(&baselines()[0].2).into_iter().find(|r| entry_of(r) != FURY).expect("an object");
+        let start = position(&r);
+        set_velocity(&mut r, [6.0, 1.5, -4.0]);
+        p.observe(addr(), &message(&r));
+        p.forget(addr());
+        let e = p.sets.iter().flat_map(|s| &s.entries).find(|e| entry_of(&e.record) == entry_of(&r)).expect("entry");
+        assert!(e.sim.is_some() && !bit(&e.record, ASLEEP), "flying, not asleep");
+        assert!(p.active(), "sent often while it flies");
+        let mut at = Instant::now();
+        let mut last = start;
+        for _ in 0..(30 * 90) {
+            at += Duration::from_millis(11);
+            p.step(at);
+            let e = p.sets.iter().flat_map(|s| &s.entries).find(|e| entry_of(&e.record) == entry_of(&r)).expect("entry");
+            let now = position(&e.record);
+            assert!(!w.blocked(last.map(|x| x as f32), now.map(|x| x as f32), 0.0), "through a wall: {last:?} -> {now:?}");
+            last = now;
+        }
+        assert!((0..3).map(|k| (last[k] - start[k]).powi(2)).sum::<f64>() > 1.0, "it moved: {start:?} -> {last:?}");
+        // A still object is only put to sleep.
+        let mut p = Props::new();
+        let r = records(&baselines()[0].2).into_iter().find(|r| entry_of(r) != FURY).expect("an object");
+        p.observe(addr(), &message(&r));
+        p.forget(addr());
+        let e = p.sets.iter().flat_map(|s| &s.entries).find(|e| entry_of(&e.record) == entry_of(&r)).expect("entry");
+        assert!(e.sim.is_none() && bit(&e.record, ASLEEP));
     }
 
     fn addr() -> SocketAddr {

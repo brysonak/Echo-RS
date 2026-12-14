@@ -755,6 +755,41 @@ pub fn write_disc_transform(p: &mut [u8; 64], x: i32, y: i32, depth: i32) {
     write_field(p, DISC_BIT + 2 * DISC_WIDTH, depth);
 }
 
+/// The disc record's velocity (record bits 164, 176, 188; see `props`):
+/// 12 bits each, `(raw - 1536) / 32` m/s.
+const DISC_VEL_BIT: usize = 192 + 164;
+
+fn bits_at(p: &[u8], bit: usize, width: usize) -> u32 {
+    (0..width).fold(0, |v, k| v | (u32::from((p[(bit + k) >> 3] >> ((bit + k) & 7)) & 1) << k))
+}
+
+fn set_bits(p: &mut [u8; 64], bit: usize, width: usize, raw: u32) {
+    for k in 0..width {
+        let (i, m) = ((bit + k) >> 3, 1u8 << ((bit + k) & 7));
+        if (raw >> k) & 1 == 1 {
+            p[i] |= m;
+        } else {
+            p[i] &= !m;
+        }
+    }
+}
+
+/// The disc state's velocity, m/s (x, y, depth).
+pub fn disc_velocity(p: &[u8]) -> Option<[f32; 3]> {
+    (p.len() == 64).then(|| std::array::from_fn(|k| (bits_at(p, DISC_VEL_BIT + 12 * k, 12) as f32 - 1536.0) / 32.0))
+}
+
+/// Write the disc state's velocity (m/s), and no spin (spin bits 200, 209,
+/// 218: 9 bits each, 144 = none).
+pub fn write_disc_velocity(p: &mut [u8; 64], v: [f32; 3]) {
+    for (k, x) in v.iter().enumerate() {
+        set_bits(p, DISC_VEL_BIT + 12 * k, 12, (x * 32.0 + 1536.0).round().clamp(0.0, 4095.0) as u32);
+    }
+    for k in 0..3 {
+        set_bits(p, 192 + 200 + 9 * k, 9, 144);
+    }
+}
+
 /// A `SR15NetCurrentLoadoutResponse` (452 bytes from PC, 20 slots; its length
 /// follows the client's slot count) as the instance it carries:
 /// its name (`unified`) at 0x44, the item count at 0x74 and (slot, item)

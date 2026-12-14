@@ -40,18 +40,32 @@ ORDER = ((8, 12), (24, 52), (40, 48), (56, 40), (176, 84), (192, 12),
 GEO = 648
 SCALAR = 800
 SOLID = (1 << 12) | (1 << 18) | (1 << 19)
+# Every section a map loads with it (client logs' LEVELLOAD lines, all at
+# the origin). Not the war room: it loads only sometimes and reaches 225 m
+# around the origin, through the maps. The menu and global levels have no
+# collision.
+CELEBRATION = ["mpl_combat_celebration_room_blue", "mpl_combat_celebration_room_orange"]
 LEVELS = {
-    "dyson": ["mpl_combat_dyson"],
-    "combustion": ["mpl_combat_combustion"],
+    "dyson": ["mpl_combat_dyson"] + CELEBRATION,
+    "combustion": ["mpl_combat_combustion"] + CELEBRATION,
     "fission": ["mpl_combat_fission", "mpl_combat_fission_cargobay", "mpl_combat_fission_climax",
-                "mpl_combat_fission_pantheon", "mpl_combat_fission_prologue"],
+                "mpl_combat_fission_pantheon", "mpl_combat_fission_prologue"] + CELEBRATION,
     "gauss": ["mpl_combat_gauss", "mpl_combat_gauss_section01a", "mpl_combat_gauss_section01b",
-              "mpl_combat_gauss_section02", "mpl_combat_gauss_section03"],
+              "mpl_combat_gauss_section02", "mpl_combat_gauss_section03"] + CELEBRATION,
     # The arena (bounce goals: did the disc turn at a surface?). Every body is
     # kept: the disc also comes off its disc-only plates.
     "arena": ["mpl_arena_a"],
+    # The arena's solid surfaces only, for the server's disc physics: native's
+    # disc turned off these in 79 of 80 bounces and flew straight through
+    # the other bodies (netrec-20261120_004239_19372).
+    "arena_solid": ["mpl_arena_a"],
+    # The social lobby and its two sections (its loose discs and toys bounce
+    # off it; blasts in its combat room stop at it): solid only.
+    "lobby": ["mpl_lobby_b2", "mpl_lobby_b_arena", "mpl_lobby_b_combat"],
 }
 ALL_BODIES = {"arena"}
+# Written without the combat_ prefix.
+PLAIN = {"arena", "arena_solid", "lobby"}
 
 
 def rotate(q, v):
@@ -125,7 +139,7 @@ def main() -> None:
                 out.append(b)
                 tri_total += len(tris)
         blob = struct.pack("<I", len(out)) + b"".join(out)
-        (DATA / (f"{name}_collision.bin" if name in ALL_BODIES else f"combat_{name}_collision.bin")).write_bytes(blob)
+        (DATA / (f"{name}_collision.bin" if name in PLAIN else f"combat_{name}_collision.bin")).write_bytes(blob)
         print(name, tri_total, "triangles", len(blob), "bytes", "bounds", [round(v, 1) for v in lo], [round(v, 1) for v in hi])
 
 if __name__ == "__main__":
