@@ -13,7 +13,6 @@ Names come from the recordings themselves, the game symbol dump (`echo-symbols_2
 
 | Name | Id | s2c | c2s | Sizes | Our code | Sent by ours |
 |---|---|---:|---:|---|---|---|
-| `SR15ForcePushPlayer` | `0x1e7cda39027bb6cc` | 45873 | 25421 | 16 | yes | yes |
 | `SR15NetAbilityActivate` | `0x06604436ae89aae0` | 747 | 181 | 8 | yes | yes |
 | `SR15NetAbilityCooldown` | `0xc4ad1c91b858ef08` | 728 | 90 | 8 | yes | yes |
 | `SR15NetActivateExplosion` | `0x36ad7f161cfba5a2` | 0 | 246 | 40 | yes |  |

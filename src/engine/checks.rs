@@ -350,7 +350,7 @@ mod tests {
             c.moved(me, [60.0, 0.0, 0.0], at(i));
         }
         assert_eq!(c.count(me, Flag::Speed), 0);
-        // A force push at the cap, 100 m/s, for 2 s: allowed.
+        // A fast push for 2 s: allowed.
         for i in 10..18 {
             c.moved(me, [60.0 + 25.0 * (i - 9) as f32, 0.0, 0.0], at(i));
         }

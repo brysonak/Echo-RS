@@ -388,8 +388,8 @@ The user's order: **Combat lobby first** (`mpl_lobby_b_combat`, symbol
   62/63 decisions. Grant flag bits above 0x1f are noise.
 - Native forwards only the current grantee's disc states: the old holder's (sent for ~150-200 ms after the
   grant) are dropped. Ours forwarded them with the new reset count. Fixed: `arena.granted` gates observe and
-  forward; cleared when the server takes the disc. StunPlayerMsg: relayed unchanged to all but the sender;
-  ForcePushPlayer: to all including the sender (both as ours).
+  forward; cleared when the server takes the disc. StunPlayerMsg: relayed unchanged to all but the sender
+  (as ours).
 - Lobby recording (NetRecorder 1.1, one player: brawler room in/out, gun, ordnance, quarter-court goal):
   the client crossing the combat area's edge sends `ComponentEvent` `c06471ffde095d63` (enter) /
   `c16471ffde095d63` (leave), module `c4b6bab2ee99ea6a`. Native answers enter with the full health

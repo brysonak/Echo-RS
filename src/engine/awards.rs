@@ -14,14 +14,16 @@
 //!    that award (their best; a tie keeps the earlier one in the table).
 //!
 //! The value shown is the stat itself, rounded; the MVP's is the score.
-//! Awards commented out in the file (`speedster`, `mathematician`) are left
-//! out here too.
+//! The file has `speedster` (arena, `highestspeed`) and `mathematician`
+//! (combat) commented out; the game still names and shows both. Arena gives
+//! SPEEDSTER here, for speeds from 40 m/s reached on their own;
+//! `mathematician` stays out.
 
 /// One `awards` entry: award name, stat name, multiplier.
 pub type AwardDef = (&'static str, &'static str, f32);
 
 /// `echo_arena` and `echo_arena_private` (the same list).
-pub const ARENA: [AwardDef; 16] = [
+pub const ARENA: [AwardDef; 17] = [
     ("bruiser", "stuns", 5.0),
     ("long_shot", "threepointgoals", 50.0),
     ("bouncer", "bouncegoals", 30.0),
@@ -30,6 +32,9 @@ pub const ARENA: [AwardDef; 16] = [
     ("guardian", "saves", 30.0),
     ("jouster", "joustswon", 40.0),
     ("unrelenting", "shotsongoal", 10.0),
+    // Commented out in the file; its multiplier went with it. 2: 40 m/s
+    // scores 80, as four goals do.
+    ("speedster", "highestspeed", 2.0),
     ("unstoppable", "goals", 20.0),
     ("greedy", "longestpossession", 4.0),
     ("eagle_eye", "passes", 20.0),
@@ -155,12 +160,13 @@ mod tests {
     fn nobody_gets_two_and_empty_players_get_none() {
         let defs = ARENA;
         let mut players = vec![vec![0.0; defs.len()]; 3];
-        players[0][0] = 4.0; // stuns
-        players[1][10] = 2.0; // passes
+        let at = |stat: &str| defs.iter().position(|d| d.1 == stat).expect("stat");
+        players[0][at("stuns")] = 4.0;
+        players[1][at("passes")] = 2.0;
         let got = choose(&defs, &players);
         // 2 passes x 20 = 40 beats 4 stuns x 5 = 20: the passer is the MVP,
         // the stunner gets Bruiser, the third player (nothing) none.
-        assert_eq!(got, vec![(1, None, 40), (0, Some(0), 4)]);
+        assert_eq!(got, vec![(1, None, 40), (0, Some(at("stuns")), 4)]);
     }
 
     #[test]

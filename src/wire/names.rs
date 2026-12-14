@@ -71,7 +71,6 @@ const NAMES: &[&str] = &[
     "SNSLobbyVoiceEntry",
     "SNSRefreshProfileForUser",
     "SNSRefreshProfileFromServer",
-    "SR15ForcePushPlayer",
     "SR15NetAbilityActivate",
     "SR15NetAbilityCooldown",
     "SR15NetActivateExplosion",

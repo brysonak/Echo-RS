@@ -267,6 +267,10 @@ impl Drop for TapeRec {
     }
 }
 
+/// After someone else pushes a player, how long their speed doesn't count
+/// toward SPEEDSTER.
+const PUSH_TAINT: Duration = Duration::from_secs(4);
+
 /// How long the replay runs on after the match ends (the awards).
 const TAPE_AFTER_MATCH: Duration = Duration::from_secs(12);
 
@@ -398,6 +402,8 @@ struct Peer {
     stats: Stats,
     /// Arena counts only the awards use.
     extra: super::stats::ArenaExtra,
+    /// Pushed by someone else until then: their speed isn't SPEEDSTER's.
+    pushed_until: Option<Instant>,
     /// Combat match totals.
     cstats: CombatStats,
     /// A hand on the payload (the client's touch state).
@@ -527,6 +533,7 @@ impl Peer {
             ping_token: 0,
             stats: Stats::default(),
             extra: super::stats::ArenaExtra::default(),
+            pushed_until: None,
             cstats: CombatStats::default(),
             on_payload: false,
             last_stun: None,
@@ -1084,7 +1091,7 @@ impl Arena {
             self.rampage_until = t + (an::RAMPAGE_COOLDOWN_S * hz) as u64;
             self.last_call = t;
             self.at(t + (an::PUNCH_DELAY_S * hz).round() as u64, Act::Event(an::pick_cue(&[&an::RAMPAGE]), MOD_ANNOUNCER, FILTER_ALL_ALT));
-        } else if t >= self.punch_until && self.minor_call(an::PUNCH_DELAY_S, an::pick_cue(&[&an::PUNCH])) {
+        } else if t >= self.punch_until && self.minor_call(an::PUNCH_DELAY_S, an::punch()) {
             self.punch_until = t + (an::PUNCH_COOLDOWN_S * hz) as u64;
         }
     }
@@ -2085,6 +2092,7 @@ fn arena_award_value(s: &Stats, x: &super::stats::ArenaExtra, stat: &str, hz: f3
         "clears" => x.clears as f32,
         "joustswon" => x.jousts_won as f32,
         "longestpossession" => x.longest_possession as f32 / hz.max(1.0),
+        "highestspeed" => x.top_speed,
         _ => 0.0,
     }
 }
@@ -2876,7 +2884,11 @@ impl Session {
             // Native relays none of the clients' own destroys: the server's
             // destroy above is the only one anyone receives.
             ACTOR_DESTROY if reliable => debug!(%from, body = %hex_str(d), "client pooled-actor destroy (not relayed)"),
-            EMOTE | FORCE_PUSH if reliable => self.relay_reliable(from, ty, d, true),
+            PLAYER_PUSH if reliable => {
+                self.pushed_by_other(d);
+                self.relay_reliable(from, ty, d, true);
+            }
+            EMOTE if reliable => self.relay_reliable(from, ty, d, true),
             SENSOR_PING if reliable => self.relay_team(from, ty, d),
             _ if reliable && super::gear::handles(ty) => {
                 let outs = self.gear.on_message(from, ty, d, Instant::now());
@@ -2889,6 +2901,36 @@ impl Session {
         }
     }
 
+    /// A push from someone else: SPEEDSTER skips the pushed player's speed
+    /// for a while.
+    fn pushed_by_other(&mut self, d: &[u8]) {
+        let Some(slot) = d.len().checked_sub(4).map(|o| usize::from(u16_at(d, o))) else { return };
+        let until = Instant::now() + PUSH_TAINT;
+        if let Some(p) = self.peers.values_mut().find(|p| p.slot == Some(slot)) {
+            p.pushed_until = Some(until);
+            p.extra.pushed();
+        }
+    }
+
+    /// A player's own body state, in play: its speed toward SPEEDSTER, unless
+    /// someone else pushed them lately.
+    fn speedster_sample(&mut self, from: SocketAddr, d: &[u8]) {
+        if d.len() != 64 || d[4..8] != super::gear::BODY_OBJECT || !self.arena.round_live || self.arena.phase != Phase::Playing {
+            return;
+        }
+        let Some(p) = self.peers.get_mut(&from) else { return };
+        if p.slot != Some(usize::from(u16_at(d, 0))) {
+            return;
+        }
+        if p.pushed_until.is_some_and(|t| Instant::now() < t) {
+            p.extra.pushed();
+            return;
+        }
+        if let Some(b) = super::replay::decode_body(d) {
+            p.extra.speed((b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1] + b.vel[2] * b.vel[2]).sqrt());
+        }
+    }
+
     fn on_mailbox(&mut self, from: SocketAddr, ty: u64, key: u64, d: &[u8]) {
         if ty == VOIP && self.is_muted(from) {
             return; // server-muted: nobody hears them
@@ -2898,6 +2940,7 @@ impl Session {
         }
         if ty == PHYSICS && self.arena_level {
             self.gear.arena_body(from, d);
+            self.speedster_sample(from, d);
         }
         if self.arena_level && super::replay::rate().is_some() && d.len() == 64 && (ty == PLAYER_STATE || (ty == PHYSICS && d[4..8] == super::gear::BODY_OBJECT))
             && let Some(p) = self.peers.get_mut(&from)
@@ -9075,7 +9118,7 @@ mod arena_end_tests {
         let s = said(&a);
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].0, 1000 + hz / 2);
-        assert!(in_table(&an::PUNCH, s[0].1));
+        assert!(in_table(&an::PUNCH, s[0].1) || s[0].1 == an::PUNCH_RARE.symbol());
         a.tick += hz / 2;
         a.announce_stun();
         assert_eq!(said(&a).len(), 1, "a second punch call gives way");

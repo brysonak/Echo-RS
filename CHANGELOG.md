@@ -3,6 +3,20 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.6.2 (2026-12-14)
+
+### New
+- Arena awards SPEEDSTER: the fastest player, if they flew 40 m/s or more
+  on their own.
+
+### Changed
+- The "Ring... Ding... Dong..." stun line plays a quarter as often as each
+  other stun line.
+- The ping players see is the fastest measured round trip less half a
+  client frame (the average wait for the headset's next frame).
+- Launcher: the guild list opens below its box instead of as a pop-up the
+  window edge cut off.
+
 ## 0.6.1 (2026-12-14)
 
 ### New

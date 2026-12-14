@@ -71,7 +71,15 @@ pub struct ArenaExtra {
     pub jousts_won: u32,
     pub longest_possession: u32,
     pub possession_run: u32,
+    /// SPEEDSTER: the fastest speed (m/s) they held for two body states in
+    /// a row, counted from `SPEEDSTER_MIN`; 0 below it.
+    pub top_speed: f32,
+    /// The last body state's speed (0 after a push).
+    pub last_speed: f32,
 }
+
+/// SPEEDSTER counts only speeds from this (m/s).
+pub const SPEEDSTER_MIN: f32 = 40.0;
 
 impl ArenaExtra {
     /// A goal of theirs: `goals` is their total with it.
@@ -88,6 +96,21 @@ impl ArenaExtra {
         if goals > 0 && goals % 3 == 0 {
             self.hat_tricks += 1;
         }
+    }
+
+    /// Their body's speed (m/s) in a state of theirs. A single state
+    /// doesn't count: the speed must hold for two in a row.
+    pub fn speed(&mut self, v: f32) {
+        let held = v.min(self.last_speed);
+        self.last_speed = v;
+        if held >= SPEEDSTER_MIN && held > self.top_speed {
+            self.top_speed = held;
+        }
+    }
+
+    /// Someone else pushed them: their speed now isn't theirs.
+    pub fn pushed(&mut self) {
+        self.last_speed = 0.0;
     }
 
     /// One more server frame with the disc in their hand.
@@ -1287,5 +1310,28 @@ mod combat_tests {
         let s = CombatStats { kills: 2, eliminations: 2, damage: 35.5, ..Default::default() };
         assert_eq!(s.to_json(), r#"{"CombatEliminations":{"op":"add","val":2},"CombatKills":{"op":"add","val":2},"CombatDamage":{"op":"add","val":35.5}}"#);
         assert_eq!(CombatStats::default().to_json(), "{}");
+    }
+}
+
+#[cfg(test)]
+mod speedster_tests {
+    use super::*;
+
+    #[test]
+    fn speedster_needs_40_held_for_two_states_and_no_push() {
+        let mut x = ArenaExtra::default();
+        x.speed(45.0); // one state alone: no
+        assert_eq!(x.top_speed, 0.0);
+        x.speed(30.0);
+        assert_eq!(x.top_speed, 0.0);
+        x.speed(39.0);
+        x.speed(39.5); // held, but under 40
+        assert_eq!(x.top_speed, 0.0);
+        x.speed(42.0);
+        x.speed(44.0); // held at 42
+        assert_eq!(x.top_speed, 42.0);
+        x.pushed(); // pushed: the next state starts over
+        x.speed(48.0);
+        assert_eq!(x.top_speed, 42.0);
     }
 }

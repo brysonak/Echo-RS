@@ -1588,10 +1588,28 @@ impl App {
         let list = list.unwrap_or_default();
         let name_of = |id: &str| list.iter().find(|g| g.id == id).map_or(id.to_string(), |g| g.name.clone());
         let shown = if chosen.is_empty() { "All guilds you host for".to_string() } else { chosen.iter().map(|id| name_of(id)).collect::<Vec<_>>().join(", ") };
+        let open_id = egui::Id::new("guilds-open");
+        let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+        let mut changed = false;
         ui.horizontal(|ui| {
-            let mut changed = false;
-            egui::ComboBox::from_id_salt("guilds").width(360.0).height(440.0).selected_text(RichText::new(shown).size(15.0)).show_ui(ui, |ui| {
-                ui.set_min_width(360.0);
+            let b = ui.add(egui::Button::new(RichText::new(&shown).size(15.0)).min_size(egui::vec2(360.0, 30.0)));
+            // The open/closed arrow, drawn: the font has no arrow glyphs.
+            let c = egui::pos2(b.rect.right() - 16.0, b.rect.center().y);
+            let pts = if open { vec![c + egui::vec2(-5.0, 3.0), c + egui::vec2(5.0, 3.0), c + egui::vec2(0.0, -3.0)] } else { vec![c + egui::vec2(-5.0, -3.0), c + egui::vec2(5.0, -3.0), c + egui::vec2(0.0, 3.0)] };
+            ui.painter().add(egui::Shape::convex_polygon(pts, ui.visuals().text_color(), egui::Stroke::NONE));
+            if b.clicked() {
+                open = !open;
+            }
+            let live = self.shared.live();
+            let r = ui.add_enabled(!fetch.busy && !live, egui::Button::new(RichText::new(if fetch.busy { "Listing…" } else { "Refresh" }).size(15.0)).min_size(egui::vec2(90.0, 30.0)));
+            let r = if live { r.on_disabled_hover_text("The running server lists them at each start: stop it to list them now") } else { r.on_hover_text("Ask EchoVRCE which guilds your account is in") };
+            if r.clicked() {
+                self.fetch_guilds();
+            }
+        });
+        if open {
+            egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                ui.set_width(360.0);
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.spacing_mut().icon_width = 20.0;
                 ui.add_space(4.0);
@@ -1616,18 +1634,13 @@ impl App {
                         }
                         changed = true;
                     }
-                }
+            }
             });
-            if changed {
-                self.setup.guilds = chosen.join(",");
-            }
-            let live = self.shared.live();
-            let r = ui.add_enabled(!fetch.busy && !live, egui::Button::new(RichText::new(if fetch.busy { "Listing…" } else { "Refresh" }).size(15.0)).min_size(egui::vec2(90.0, 30.0)));
-            let r = if live { r.on_disabled_hover_text("The running server lists them at each start: stop it to list them now") } else { r.on_hover_text("Ask EchoVRCE which guilds your account is in") };
-            if r.clicked() {
-                self.fetch_guilds();
-            }
-        });
+        }
+        ui.data_mut(|d| d.insert_temp(open_id, open));
+        if changed {
+            self.setup.guilds = chosen.join(",");
+        }
         if let Some(e) = &fetch.error {
             ui.label(RichText::new(format!("🗙  {e}")).color(c_red()));
         } else if !list.is_empty() && !list.iter().any(|g| g.host) {

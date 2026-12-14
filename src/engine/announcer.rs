@@ -367,8 +367,9 @@ pub const POSSESSION_ORANGE: [Cue; 8] = [
 ];
 pub const POSSESSION_LOOSE_S: f32 = 2.0;
 
-/// A stun: the stock punch lines and the `MPL_ARENA_PUNCH` scenes.
-pub const PUNCH: [Cue; 17] = [
+/// A stun: the stock punch lines and the `MPL_ARENA_PUNCH` scenes
+/// (`PUNCH_RARE` aside).
+pub const PUNCH: [Cue; 16] = [
     Name("MP_ANNOUNCER_0040A_PUNCH"),
     Name("MP_ANNOUNCER_0040B_PUNCH"),
     Name("MP_ANNOUNCER_0040C_PUNCH"),
@@ -385,8 +386,11 @@ pub const PUNCH: [Cue; 17] = [
     Name("MPL_ARENA_PUNCH_E1"),
     Name("MPL_ARENA_PUNCH_F1"),
     Name("MPL_ARENA_PUNCH_G1"),
-    Name("MPL_ARENA_PUNCH_H1"),
 ];
+/// "Ring... Ding... Dong..." (the host, 2026-12-14: way too often as one of
+/// 17): a quarter as likely as each other punch line.
+pub const PUNCH_RARE: Cue = Name("MPL_ARENA_PUNCH_H1");
+pub const PUNCH_RARE_SHARE: f32 = 0.25 / (PUNCH.len() as f32 + 0.25);
 /// Native's delay before a punch call.
 pub const PUNCH_DELAY_S: f32 = 0.5;
 /// After a punch call, no other for this long (the host's pick,
@@ -435,6 +439,11 @@ pub fn pick_cue(tables: &[&[Cue]]) -> u64 {
 /// A save: native's table and the line it leaves out.
 pub fn save() -> u64 {
     if rand::random::<usize>() % (SAVE.len() + 1) == 0 { SAVE_EXTRA[0].symbol() } else { pick(&SAVE) }
+}
+
+/// A stun's call: `PUNCH_RARE` `PUNCH_RARE_SHARE` of the time.
+pub fn punch() -> u64 {
+    if rand::random::<f32>() < PUNCH_RARE_SHARE { PUNCH_RARE.symbol() } else { pick_cue(&[&PUNCH]) }
 }
 
 /// A slam dunk's call: the favourite `DUNK_FAVOURITE_SHARE` of the time.
