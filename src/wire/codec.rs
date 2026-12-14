@@ -33,8 +33,6 @@ const MAX_MESSAGE_BYTES: usize = 65_536;
 const ID_CAP: usize = 4_096;
 /// Bytes of previous payloads remembered per decoder (per generation).
 const BASE_BYTES_CAP: usize = 1 << 20;
-/// Payloads kept per message id as delta bases (`MessageDecoder::prev`).
-const BASES_KEPT: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedMessage {
@@ -579,10 +577,8 @@ pub struct MessageDecoder {
     mailbox: bool,
     /// Message id → (type, mailbox key).
     ids: TwoGen<u64, (u64, u64)>,
-    /// Message id → its last few payloads, (frame, words), oldest first:
-    /// a delta is decoded against the one of the frame before it, which
-    /// need not be the newest when packets came out of order.
-    prev: TwoGen<u64, Vec<(u32, Vec<u32>)>>,
+    /// Message id → (frame, payload words) of its last payload.
+    prev: TwoGen<u64, (u32, Vec<u32>)>,
     /// Records skipped: an id never seen in full, or a delta on a payload
     /// this decoder doesn't have (the frame before was lost or dropped).
     pub undecoded: u64,
@@ -596,7 +592,7 @@ impl MessageDecoder {
             encoded: false,
             mailbox,
             ids: TwoGen::new(ID_CAP, usize::MAX, |_| 0),
-            prev: TwoGen::new(ID_CAP, BASE_BYTES_CAP, |h| h.iter().map(|(_, w)| w.len() * 4).sum()),
+            prev: TwoGen::new(ID_CAP, BASE_BYTES_CAP, |(_, w)| w.len() * 4),
             undecoded: 0,
         }
     }
@@ -673,22 +669,23 @@ impl MessageDecoder {
             self.ids.insert(rec.id, (rec.type_, rec.key));
 
             let n_words = (rec.size as usize).div_ceil(4);
-            let mut hist = self.prev.take(&rec.id).unwrap_or_default();
-            let mut words = if rec.relative {
-                // A relative payload needs this id's payload of the frame
-                // before. Kept apart from the newest: one that doesn't
-                // match leaves the bases as they were, for the next.
-                match hist.iter().rev().find(|(f, _)| (f.wrapping_add(1) & 0x3f) == (rec.frame & 0x3f)) {
-                    Some((_, w)) => w.clone(),
-                    None => {
-                        self.undecoded += 1;
-                        self.prev.insert(rec.id, hist);
-                        r.skip(rec.bits as usize);
-                        continue;
-                    }
+            // A relative payload needs this id's payload of the frame before
+            // (mod 64). One that doesn't match frees the base, as the game's
+            // own decoder does: the frame number wraps every 64 frames, so a
+            // base kept past a miss could match a later delta and decode
+            // wrong bytes.
+            let mut words = match (self.prev.take(&rec.id), rec.relative) {
+                (Some((f, w)), true) if (f.wrapping_add(1) & 0x3f) == (rec.frame & 0x3f) => w,
+                (_, true) => {
+                    self.undecoded += 1;
+                    r.skip(rec.bits as usize);
+                    continue;
                 }
-            } else {
-                Vec::new()
+                (Some((_, mut w)), false) => {
+                    w.clear();
+                    w
+                }
+                (None, false) => Vec::new(),
             };
             words.resize(n_words, 0);
 
@@ -720,12 +717,7 @@ impl MessageDecoder {
 
             let mut payload: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             payload.truncate(rec.size as usize);
-            hist.retain(|(f, _)| (f & 0x3f) != (rec.frame & 0x3f));
-            hist.push((rec.frame, words));
-            if hist.len() > BASES_KEPT {
-                hist.remove(0);
-            }
-            self.prev.insert(rec.id, hist);
+            self.prev.insert(rec.id, (rec.frame, words));
             out.push(DecodedMessage { size_bytes: rec.size, type_: rec.type_, mailbox: rec.key, data: payload });
             r.skip(rec.bits as usize);
         }
@@ -773,31 +765,32 @@ mod tests {
     }
 
     /// A delta whose base frame is missing is skipped and counted, and the
-    /// bases already held stay: the missing frame, come late, still
-    /// decodes against them, and so does the frame after it.
+    /// base is freed (as the game's decoder does): the next delta fails too
+    /// until a whole payload comes.
     #[test]
-    fn a_delta_on_a_missing_frame_leaves_the_bases_for_later() {
+    fn a_delta_on_a_missing_frame_frees_the_base() {
         let mut dec = MessageDecoder::new(true);
         dec.encoded = true;
         assert_eq!(word_of(&mut dec, &one_record(true, 1, false, &[10])), Some(10));
-        // Frame 3 comes before frame 2: its base isn't here yet.
-        assert_eq!(word_of(&mut dec, &one_record(false, 3, true, &[20 ^ 30])), None);
-        assert_eq!(dec.undecoded, 1);
-        // Frame 2 still decodes against frame 1's payload...
         assert_eq!(word_of(&mut dec, &one_record(false, 2, true, &[10 ^ 20])), Some(20));
-        // ...and frame 3 against frame 2's.
-        assert_eq!(word_of(&mut dec, &one_record(false, 3, true, &[20 ^ 30])), Some(30));
+        // Frame 3 never came: frame 4's delta has no base.
+        assert_eq!(word_of(&mut dec, &one_record(false, 4, true, &[30 ^ 40])), None);
+        assert_eq!(word_of(&mut dec, &one_record(false, 5, true, &[40 ^ 50])), None);
+        assert_eq!(dec.undecoded, 2);
+        assert_eq!(word_of(&mut dec, &one_record(false, 6, false, &[60])), Some(60));
+        assert_eq!(word_of(&mut dec, &one_record(false, 7, true, &[60 ^ 70])), Some(70));
     }
 
-    /// A delta is taken against the payload of the frame before it, even
-    /// when a newer one is held.
+    /// A base 64 frames old is never matched again, though its frame
+    /// number does (mod 64).
     #[test]
-    fn a_delta_finds_its_own_base_not_the_newest() {
+    fn a_freed_base_cannot_match_when_the_frame_number_wraps() {
         let mut dec = MessageDecoder::new(true);
         dec.encoded = true;
         assert_eq!(word_of(&mut dec, &one_record(true, 1, false, &[10])), Some(10));
-        assert_eq!(word_of(&mut dec, &one_record(false, 2, true, &[10 ^ 20])), Some(20));
-        assert_eq!(word_of(&mut dec, &one_record(false, 2, true, &[10 ^ 25])), Some(25));
+        assert_eq!(word_of(&mut dec, &one_record(false, 9, true, &[1])), None);
+        // 65 frames on: (1 + 1) & 0x3f again.
+        assert_eq!(word_of(&mut dec, &one_record(false, 2, true, &[1])), None);
     }
 
     fn round_trip(mailbox: bool, encoded: bool) {

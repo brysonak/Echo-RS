@@ -3,6 +3,15 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.6.6 (2026-12-14)
+
+### Fixed
+- An update the game sends as changes on one this side doesn't have frees
+  that base again, as the game's own decoder does. 0.6.5 kept the last 8
+  versions instead; since the frame number those changes name wraps every
+  64 frames, a kept version could match a much later change and give a
+  player a wrong position. The reordering hold from 0.6.5 stays.
+
 ## 0.6.5 (2026-12-14)
 
 ### Fixed
