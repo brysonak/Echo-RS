@@ -126,36 +126,69 @@ pub struct Upstreams {
     /// such as playit.gg. Announced with nakama's `serveraddr=`.
     public_addrs: Vec<String>,
     /// A region other than `default`: sent as EchoVRCE's `regions=` URL
-    /// parameter (with `default`, to stay in the public pool), not as the
-    /// registration's region symbol, which EchoVRCE no longer reads
-    /// ("The 'serverregion' command line argument is deprecated").
+    /// parameter (with `default`, to stay in the public pool, unless
+    /// allocate-only), not as the registration's region symbol, which
+    /// EchoVRCE no longer reads ("The 'serverregion' command line argument
+    /// is deprecated").
     regions: Option<String>,
+    /// EchoVRCE's `guilds=`: the Discord guilds to host for (none: every
+    /// guild where the account has the server host role).
+    guilds: Option<String>,
 }
 
+/// The region sent when allocate-only and no other region is given:
+/// EchoVRCE puts a server that names no region in `default`.
+const ALLOCATE_ONLY_REGION: &str = "private";
+
 /// Pure: the `regions=` value for `region`, or none for the default one.
-fn regions_param(region: &str) -> Option<String> {
-    // One region or several, comma-separated; `default` (the public pool)
-    // always first, once.
+/// One region or several, comma-separated; `default` (the public pool)
+/// first, once, unless `allocate_only` (then never, and `private` when
+/// nothing else is left).
+fn regions_param(region: &str, allocate_only: bool) -> Option<String> {
     let enc = |r: &str| -> String { r.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect() };
-    let mut list = vec!["default".to_string()];
+    let mut list = if allocate_only { Vec::new() } else { vec!["default".to_string()] };
     for r in region.split(',').map(str::trim).filter(|r| !r.is_empty()) {
         let e = enc(r);
-        if !list.iter().any(|x| x.eq_ignore_ascii_case(&e)) {
-            list.push(e);
+        if (allocate_only && e.eq_ignore_ascii_case("default")) || list.iter().any(|x| x.eq_ignore_ascii_case(&e)) {
+            continue;
         }
+        list.push(e);
+    }
+    if allocate_only {
+        if list.is_empty() {
+            list.push(ALLOCATE_ONLY_REGION.into());
+        }
+        return Some(list.join(","));
     }
     (list.len() > 1).then(|| list.join(","))
 }
 
+/// Pure: the `guilds=` value: Discord guild IDs (digits), deduplicated.
+fn guilds_param(guilds: &[String]) -> Option<String> {
+    let mut list: Vec<&str> = Vec::new();
+    for g in guilds.iter().flat_map(|g| g.split(',')).map(str::trim) {
+        if !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()) && !list.contains(&g) {
+            list.push(g);
+        }
+    }
+    (!list.is_empty()).then(|| list.join(","))
+}
+
 impl Upstreams {
     pub fn new(backend: Backend, lan_ip: Ipv4Addr, region: &str, login_url: Option<String>, public_addrs: Vec<String>) -> Arc<Self> {
+        Self::hosting(backend, lan_ip, region, &[], false, login_url, public_addrs)
+    }
+    /// With EchoVRCE's hosting choices: the guilds to host for and whether to
+    /// stay out of public matchmaking.
+    pub fn hosting(backend: Backend, lan_ip: Ipv4Addr, region: &str, guilds: &[String], allocate_only: bool, login_url: Option<String>, public_addrs: Vec<String>) -> Arc<Self> {
         let login_url = login_url.filter(|u| !u.trim().is_empty()).or_else(|| match &backend {
             Backend::EchoRelay { url } | Backend::Nakama { url } if is_serverdb(url) => Some(login_from_serverdb(url)),
             _ => None,
         });
-        let regions = regions_param(region);
+        let regions = regions_param(region, allocate_only);
+        let guilds = guilds_param(guilds);
         let region = if regions.is_some() { sns::symbol("default") } else { sns::symbol(region) };
-        Arc::new(Self { backend, lan_ip, region, regions, login_url, instances: DashMap::new(), wide_registration: AtomicBool::new(true), registration_confirmed: AtomicBool::new(false), backend_nakama: AtomicBool::new(false), layout_flips: Default::default(), layout_quick: AtomicBool::new(false), gate: Gate::new(), start: Instant::now(), public_addrs })
+        Arc::new(Self { backend, lan_ip, region, regions, login_url, instances: DashMap::new(), wide_registration: AtomicBool::new(true), registration_confirmed: AtomicBool::new(false), backend_nakama: AtomicBool::new(false), layout_flips: Default::default(), layout_quick: AtomicBool::new(false), gate: Gate::new(), start: Instant::now(), public_addrs, guilds })
     }
     /// The backend URL for one instance's socket: with its public address
     /// (`serveraddr=`) when it has one. A host name is looked up here, at
@@ -168,6 +201,11 @@ impl Upstreams {
             && !url.contains("regions=")
         {
             url = format!("{url}&regions={r}");
+        }
+        if let Some(g) = &self.guilds
+            && !url.contains("guilds=")
+        {
+            url = format!("{url}&guilds={g}");
         }
         let Some(addr) = self.public_addrs.get(idx as usize).filter(|_| !url.contains("serveraddr=")) else { return url };
         let addr = match tokio::net::lookup_host(addr.as_str()).await {
@@ -1206,13 +1244,19 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn a_region_goes_in_the_url_with_default() {
-    assert_eq!(regions_param("default"), None);
-    assert_eq!(regions_param(" "), None);
-    assert_eq!(regions_param("uk-london"), Some("default,uk-london".into()));
-    assert_eq!(regions_param("my region"), Some("default,my%20region".into()));
-    assert_eq!(regions_param("default,Testrust"), Some("default,Testrust".into()));
-    assert_eq!(regions_param(" uk-london , us-east,default,uk-london"), Some("default,uk-london,us-east".into()));
-    assert_eq!(regions_param("Default, ,"), None);
+    assert_eq!(regions_param("default", false), None);
+    assert_eq!(regions_param(" ", false), None);
+    assert_eq!(regions_param("uk-london", false), Some("default,uk-london".into()));
+    assert_eq!(regions_param("my region", false), Some("default,my%20region".into()));
+    assert_eq!(regions_param("default,Testrust", false), Some("default,Testrust".into()));
+    assert_eq!(regions_param(" uk-london , us-east,default,uk-london", false), Some("default,uk-london,us-east".into()));
+    assert_eq!(regions_param("Default, ,", false), None);
+    // Allocate only: never `default`; `private` when nothing else is left.
+    assert_eq!(regions_param("default", true), Some("private".into()));
+    assert_eq!(regions_param("", true), Some("private".into()));
+    assert_eq!(regions_param("default,uk-london", true), Some("uk-london".into()));
+    assert_eq!(guilds_param(&[]), None);
+    assert_eq!(guilds_param(&["111, 222".into(), "111".into(), "x".into()]), Some("111,222".into()));
 }
 
 #[cfg(test)]

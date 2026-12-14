@@ -81,6 +81,35 @@ fn account_path() -> PathBuf {
     exe_dir().join("echovrce-account.json")
 }
 
+/// The guilds the account is in, as the server last listed them
+/// (`--list-guilds`, and at each start).
+fn guilds_path() -> PathBuf {
+    exe_dir().join("echovrce-account-guilds.json")
+}
+
+/// A guild in the list: (Discord ID, name, can host for it).
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+struct Guild {
+    id: String,
+    name: String,
+    host: bool,
+}
+
+fn guilds_on_file() -> Option<Vec<Guild>> {
+    serde_json::from_str(&std::fs::read_to_string(guilds_path()).ok()?).ok()
+}
+
+/// Pure: the guild IDs in a comma-separated list (digits only, once each).
+fn guild_ids(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for g in text.split([',', ' ', '\n']).map(str::trim) {
+        if !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()) && !out.iter().any(|x| x == g) {
+            out.push(g.to_string());
+        }
+    }
+    out
+}
+
 /// Whose the sign-in in the account file is: (name, Discord ID).
 fn account_on_file() -> Option<(String, String)> {
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(account_path()).ok()?).ok()?;
@@ -108,6 +137,14 @@ struct Setup {
     excluded_modes: Vec<String>,
     excluded_maps: Vec<String>,
     region: String,
+    /// EchoVRCE: the Discord guilds to host for (IDs, comma-separated).
+    /// Empty: every guild where the account has the server host role.
+    #[serde(default)]
+    guilds: String,
+    /// In EchoVRCE's public matchmaking (the `default` region). Off: the
+    /// game servers are used only through `/allocate` (`--allocate-only`).
+    #[serde(default = "yes")]
+    public_matchmaking: bool,
     public_ip: String,
     /// Ask the router (UPnP) to forward the game ports.
     upnp: bool,
@@ -169,6 +206,8 @@ impl Default for Setup {
             excluded_modes: Vec::new(),
             excluded_maps: Vec::new(),
             region: "default".into(),
+            guilds: String::new(),
+            public_matchmaking: true,
             public_ip: String::new(),
             upnp: true,
             playit: false,
@@ -273,6 +312,13 @@ impl Setup {
         }
         if self.sign_in() == SignIn::Discord {
             a.extend(["--account-file".into(), account_path().display().to_string()]);
+        }
+        let guilds = guild_ids(&self.guilds);
+        if !guilds.is_empty() {
+            a.extend(["--guilds".into(), guilds.join(",")]);
+        }
+        if !self.public_matchmaking {
+            a.push("--allocate-only".into());
         }
         match self.tunnels() {
             Some(Ok(t)) if !t.is_empty() => {
@@ -748,6 +794,15 @@ struct App {
     sign_in: Arc<Mutex<echovrce::Flow>>,
     sign_in_cancel: Arc<std::sync::atomic::AtomicBool>,
     link: replays::LinkState,
+    /// The guild list being fetched (`--list-guilds`): busy, or what went wrong.
+    guild_fetch: Arc<Mutex<GuildFetch>>,
+}
+
+#[derive(Default, Clone)]
+struct GuildFetch {
+    busy: bool,
+    tried: bool,
+    error: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -815,6 +870,7 @@ impl App {
             sign_in: Default::default(),
             sign_in_cancel: Default::default(),
             link: Default::default(),
+            guild_fetch: Default::default(),
         }
     }
 
@@ -1470,6 +1526,7 @@ impl App {
         ui.add_space(6.0);
         if choice == SignIn::Discord {
             self.discord_section(ui);
+            self.hosting_section(ui);
             return;
         }
         let s = &mut self.setup;
@@ -1491,6 +1548,129 @@ impl App {
                 ui.label(RichText::new(format!("✔  {}", redact(&u))).color(c_green()).size(13.0));
             }
         }
+        self.hosting_section(ui);
+    }
+
+    /// EchoVRCE: which guilds to host for, and public matchmaking or
+    /// allocate only.
+    fn hosting_section(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
+        if self.setup.sign_in() == SignIn::Discord {
+            self.guild_picker(ui);
+        } else {
+            field_label(ui, "Guilds", "Discord server IDs to host for, comma-separated. Empty: every guild where your account has the server host role. A guilds= already in the config's address wins.");
+            ui.add(egui::TextEdit::singleline(&mut self.setup.guilds).desired_width(320.0).hint_text("all guilds you host for"));
+        }
+        ui.add_space(6.0);
+        ui.checkbox(&mut self.setup.public_matchmaking, "Public matchmaking");
+        hint(
+            ui,
+            if self.setup.public_matchmaking {
+                "Players matchmaking in the public pool (the default region) can land on your servers, as well as /allocate and /create in your guilds."
+            } else {
+                "Allocate only: your servers are used only when someone uses /allocate or /create in a guild you host for. They stay out of public matchmaking."
+            },
+        );
+    }
+
+    /// Signed in with Discord: the guilds the account is in, to tick.
+    fn guild_picker(&mut self, ui: &mut egui::Ui) {
+        if account_on_file().is_none() {
+            return;
+        }
+        let fetch = self.guild_fetch.lock().expect("guilds").clone();
+        let list = guilds_on_file();
+        if list.is_none() && !fetch.busy && !fetch.tried && !self.shared.live() {
+            self.fetch_guilds();
+        }
+        field_label(ui, "Guilds", "The guilds to host for. EchoVRCE lets your servers host only where your account has the guild's server host role.");
+        let mut chosen = guild_ids(&self.setup.guilds);
+        let list = list.unwrap_or_default();
+        let name_of = |id: &str| list.iter().find(|g| g.id == id).map_or(id.to_string(), |g| g.name.clone());
+        let shown = if chosen.is_empty() { "All guilds you host for".to_string() } else { chosen.iter().map(|id| name_of(id)).collect::<Vec<_>>().join(", ") };
+        ui.horizontal(|ui| {
+            let mut changed = false;
+            egui::ComboBox::from_id_salt("guilds").width(360.0).height(440.0).selected_text(RichText::new(shown).size(15.0)).show_ui(ui, |ui| {
+                ui.set_min_width(360.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.spacing_mut().icon_width = 20.0;
+                ui.add_space(4.0);
+                let mut all = chosen.is_empty();
+                if ui.checkbox(&mut all, RichText::new("All guilds you host for").size(16.0)).changed() && all {
+                    chosen.clear();
+                    changed = true;
+                }
+                ui.separator();
+                if list.is_empty() {
+                    ui.label(RichText::new("No guilds listed yet: press Refresh").color(c_muted()));
+                }
+                for g in &list {
+                    let mut on = chosen.contains(&g.id);
+                    let label = if g.host { RichText::new(&g.name).size(16.0) } else { RichText::new(format!("{}  (no server host role)", g.name)).size(16.0).color(c_muted()) };
+                    let r = ui.add_enabled(g.host || on, egui::Checkbox::new(&mut on, label)).on_hover_text(format!("Discord server ID {}", g.id));
+                    if r.changed() {
+                        if on {
+                            chosen.push(g.id.clone());
+                        } else {
+                            chosen.retain(|x| x != &g.id);
+                        }
+                        changed = true;
+                    }
+                }
+            });
+            if changed {
+                self.setup.guilds = chosen.join(",");
+            }
+            let live = self.shared.live();
+            let r = ui.add_enabled(!fetch.busy && !live, egui::Button::new(RichText::new(if fetch.busy { "Listing…" } else { "Refresh" }).size(15.0)).min_size(egui::vec2(90.0, 30.0)));
+            let r = if live { r.on_disabled_hover_text("The running server lists them at each start: stop it to list them now") } else { r.on_hover_text("Ask EchoVRCE which guilds your account is in") };
+            if r.clicked() {
+                self.fetch_guilds();
+            }
+        });
+        if let Some(e) = &fetch.error {
+            ui.label(RichText::new(format!("🗙  {e}")).color(c_red()));
+        } else if !list.is_empty() && !list.iter().any(|g| g.host) {
+            ui.label(RichText::new("Your account has the server host role in none of its guilds: ask a guild's admins for it.").color(c_red()));
+        }
+    }
+
+    /// Lists the account's guilds with the server (`--list-guilds`), which
+    /// renews the sign-in as it does when it runs: never while it runs.
+    fn fetch_guilds(&mut self) {
+        let Some(exe) = find_server() else {
+            self.guild_fetch.lock().expect("guilds").error = Some("The server program isn't next to the launcher.".into());
+            return;
+        };
+        if self.shared.live() {
+            return;
+        }
+        *self.guild_fetch.lock().expect("guilds") = GuildFetch { busy: true, tried: true, error: None };
+        let (state, ctx) = (self.guild_fetch.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let mut cmd = Command::new(&exe);
+            cmd.args(["--account-file", &account_path().display().to_string(), "--list-guilds"])
+                .current_dir(exe.parent().unwrap_or(Path::new(".")))
+                .env("NO_COLOR", "1")
+                .env("ERS_LOG", "warn")
+                .stdin(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            let error = match cmd.output() {
+                Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).lines().any(|l| l.starts_with("GUILDS ")) => None,
+                Ok(o) => {
+                    let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+                    let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no details").trim().to_string();
+                    Some(format!("Couldn't list your guilds: {}", last.chars().take(200).collect::<String>()))
+                }
+                Err(e) => Some(format!("Couldn't run the server to list your guilds: {e}")),
+            };
+            *state.lock().expect("guilds") = GuildFetch { busy: false, tried: true, error };
+            ctx.request_repaint();
+        });
     }
 
     /// Sign in with Discord: a code approved on echovrce.com.
@@ -1617,7 +1797,7 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut s.public_ip).desired_width(160.0).hint_text("auto"));
                 ui.end_row();
             }
-            field_label(ui, "Region", "One or more, comma-separated; default (public matchmaking) is always included");
+            field_label(ui, "Region", "One or more, comma-separated; default (public matchmaking) is included while Public matchmaking is on");
             ui.add(egui::TextEdit::singleline(&mut s.region).desired_width(160.0));
             ui.end_row();
         });
@@ -2301,6 +2481,18 @@ Updating the graphics driver usually fixes this.", errors.join("
 #[cfg(test)]
 mod playit_tests {
     use super::*;
+
+    #[test]
+    fn guilds_and_allocate_only_reach_the_server() {
+        assert_eq!(guild_ids("111, 222,111 x\n333"), vec!["111", "222", "333"]);
+        let s = Setup { config_json: "ws://h/serverdb".into(), guilds: "111,222".into(), public_matchmaking: false, ..Setup::default() };
+        let a = s.args("ws://h/serverdb", 1);
+        let at = a.iter().position(|x| x == "--guilds").expect("--guilds");
+        assert_eq!(a[at + 1], "111,222");
+        assert!(a.contains(&"--allocate-only".to_string()));
+        let a = Setup { config_json: "ws://h/serverdb".into(), ..Setup::default() }.args("ws://h/serverdb", 1);
+        assert!(!a.contains(&"--guilds".to_string()) && !a.contains(&"--allocate-only".to_string()));
+    }
 
     #[test]
     fn playit_addresses_become_the_servers_public_addresses() {

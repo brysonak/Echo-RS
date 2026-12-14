@@ -3,11 +3,19 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
-## Unreleased
+## 0.6.1 (2026-12-14)
 
 ### New
 - Releases carry an ARM Linux build too, `echo-rust-server-linux-arm64.zip`
   (Oracle A1 and other ARM hosts); the launcher on ARM Linux updates from it.
+- Choose the guilds to host for. Signed in with Discord, the launcher lists
+  the account's guilds and which ones it has the server host role in (tick
+  one or more); with a pasted config, type the guild IDs. Server:
+  `--guilds`, and `--list-guilds` to print them. At each start the server
+  logs which guilds it hosts for, and warns about chosen ones it can't.
+- Public matchmaking can be turned off: allocate only (`--allocate-only`).
+  The game servers then stay out of the `default` region and are used only
+  through `/allocate` and `/create`.
 
 ## 0.6.0 (2026-12-13)
 

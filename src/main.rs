@@ -140,9 +140,26 @@ struct Args {
     login_url: Option<String>,
 
     /// Region(s) to host for, comma-separated (EchoVRCE: sent as `regions=`,
-    /// with `default`, the public pool, always included).
+    /// with `default`, the public pool, included unless `--allocate-only`).
     #[arg(long, env = "ERS_REGION", default_value = "default")]
     region: String,
+
+    /// EchoVRCE: host only for these Discord guilds (server IDs,
+    /// comma-separated; sent as `guilds=`). None: every guild where the
+    /// account has the server host role.
+    #[arg(long, env = "ERS_GUILDS", value_delimiter = ',')]
+    guilds: Vec<String>,
+
+    /// EchoVRCE: stay out of public matchmaking (the `default` region): the
+    /// game servers are used only when someone allocates one (`/allocate`,
+    /// `/create`) in a guild they host for.
+    #[arg(long, env = "ERS_ALLOCATE_ONLY", value_parser = clap::builder::BoolishValueParser::new())]
+    allocate_only: bool,
+
+    /// With `--account-file`: print the guilds the account can host for
+    /// (JSON) and exit.
+    #[arg(long)]
+    list_guilds: bool,
 
     /// Shared secret game servers on other machines must give to register at
     /// `/fleet` (`?token=` or `Authorization: Bearer`). Without it only game
@@ -357,6 +374,12 @@ fn bind_tcp(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
 /// address the backend hands players), from api.ipify.org over IPv4.
 /// `--public-addr` values as one `host:port` per game server; `host:a-b`
 /// expands to a..=b.
+/// Keeps the account's guild list next to its file, for the launcher's and
+/// the VM app's guild pickers.
+fn account_write_guilds(account_file: &std::path::Path, g: &[account::Guild]) -> std::io::Result<()> {
+    std::fs::write(account::guilds_cache_path(account_file), serde_json::to_vec_pretty(g).unwrap_or_default())
+}
+
 fn public_addrs(given: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for g in given.iter().map(|g| g.trim()).filter(|g| !g.is_empty()) {
@@ -585,6 +608,35 @@ async fn main() -> Result<()> {
         upstream_url = Some(url);
         // Check the sign-in now, not at the first registration.
         account::bearer().await.inspect_err(signed_out)?;
+        if args.list_guilds {
+            let g = account::guilds().await?;
+            let _ = account_write_guilds(path, &g);
+            println!("GUILDS {}", serde_json::to_string(&g)?);
+            return Ok(());
+        }
+        // Which guilds it hosts for, in the log and for the launcher's list.
+        let (path, wanted) = (path.clone(), args.guilds.clone());
+        tokio::spawn(async move {
+            match account::guilds().await {
+                Ok(g) => {
+                    let _ = account_write_guilds(&path, &g);
+                    let hosting: Vec<&account::Guild> = g.iter().filter(|x| x.host && (wanted.is_empty() || wanted.contains(&x.id))).collect();
+                    let names = hosting.iter().map(|x| format!("{} ({})", x.name, x.id)).collect::<Vec<_>>().join(", ");
+                    if hosting.is_empty() {
+                        warn!(chosen = %wanted.join(","), "EchoVRCE will list these game servers in no guild: the account has the server host role in none of the chosen guilds");
+                    } else {
+                        info!(guilds = %names, "hosting for these guilds (the account has their server host role)");
+                    }
+                    for id in wanted.iter().filter(|id| !g.iter().any(|x| x.host && &x.id == *id)) {
+                        let name = g.iter().find(|x| &x.id == id).map_or("a guild the account isn't in", |x| x.name.as_str());
+                        warn!(guild = %id, name, "chosen guild skipped by EchoVRCE: the account doesn't have its server host role");
+                    }
+                }
+                Err(e) => warn!(error = %format!("{e:#}"), "couldn't list the account's guilds"),
+            }
+        });
+    } else if args.list_guilds {
+        bail!("--list-guilds needs --account-file");
     }
     let backend = match (args.backend, upstream_url.clone()) {
         (BackendKind::Builtin, _) => upstream::Backend::Builtin,
@@ -620,7 +672,7 @@ async fn main() -> Result<()> {
         }
         args.min_idle = args.min_idle.min(args.max_instances);
     }
-    let upstreams = upstream::Upstreams::new(backend.clone(), lan_ip, &args.region, args.login_url.clone(), tunnel);
+    let upstreams = upstream::Upstreams::hosting(backend.clone(), lan_ip, &args.region, &args.guilds, args.allocate_only, args.login_url.clone(), tunnel);
     let login_url = upstreams.login_url.clone();
     let app = services::App::new(hub.clone(), upstreams.clone(), args.fleet_token.clone());
 
