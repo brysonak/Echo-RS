@@ -227,6 +227,8 @@ pub struct LinkStats {
     /// The peer's records that could not be decoded: deltas on a payload
     /// this side never got (its frame lost or dropped as late).
     pub undecoded: u64,
+    /// Messages sent telling the peer of them (`report_undecoded`).
+    pub told: u64,
 }
 
 /// A gap between two of a peer's mailbox frames this long or longer is a
@@ -844,6 +846,7 @@ impl Transport {
         }
 
         if frame {
+            self.report_undecoded();
             self.flush_mailbox(now, out);
         }
 
@@ -856,6 +859,23 @@ impl Transport {
             Self::stamp(&mut plain, hdr);
             self.seal(&plain, out);
         }
+    }
+
+    /// Tells the peer which of its records could not be decoded, as native
+    /// does (ids as u64s, under the message's own type as key). The game then
+    /// sends those updates whole. Untold, it goes on sending changes on
+    /// something this side never got: after a stall every one of a player's
+    /// body and hand records was useless for 15 s and more, and they stood
+    /// frozen for everyone while the disc in their hand moved on (2026-12-15).
+    /// Lost on the way, the next use of the same id fails and is told again.
+    fn report_undecoded(&mut self) {
+        if self.mb_dec.failed.is_empty() {
+            return;
+        }
+        let ids: Vec<u8> = std::mem::take(&mut self.mb_dec.failed).iter().flat_map(|id| id.to_le_bytes()).collect();
+        let ty = crate::engine::msg::ENCODING_FAIL;
+        self.stats.told += 1;
+        self.queue_mailbox(ty, ty, &ids);
     }
 
     /// One mailbox message in a frame of its own, sent now instead of with
@@ -1008,6 +1028,38 @@ mod tests {
         let mut out = Vec::new();
         tx.mailbox_now(0x1234, 7, &[b; 16], &mut out);
         out.iter().filter_map(|p| rx.receive(p)).map(|r| r.mailbox.len()).sum()
+    }
+
+    /// An update whose base was lost: the peer is told its id once per
+    /// server frame it fails in, and again if it fails again.
+    #[test]
+    fn the_peer_is_told_what_could_not_be_decoded() {
+        use crate::engine::msg::ENCODING_FAIL;
+        use crate::wire::codec::tests::one_record;
+        let (mut player, mut server) = pair();
+        server.mb_dec.encoded = true;
+        let told = |server: &mut Transport, player: &mut Transport| -> Vec<(u64, u64, Vec<u8>)> {
+            let mut out = Vec::new();
+            server.flush(&mut out);
+            out.iter().filter_map(|p| player.receive(p)).flat_map(|r| r.mailbox).map(|m| (m.type_, m.mailbox, m.data)).collect()
+        };
+        let feed = |server: &mut Transport, body: &[u8]| {
+            let mut out = Vec::new();
+            server.mb_dec.decode(body, &mut out);
+            out.len()
+        };
+        assert_eq!(feed(&mut server, &one_record(true, 1, false, &[10])), 1);
+        assert!(told(&mut server, &mut player).is_empty(), "nothing failed");
+        // Frame 2 lost: 3 and 4 are changes on something never received.
+        assert_eq!(feed(&mut server, &one_record(false, 3, true, &[1])), 0);
+        assert_eq!(feed(&mut server, &one_record(false, 4, true, &[1])), 0);
+        let one = vec![(ENCODING_FAIL, ENCODING_FAIL, 1u64.to_le_bytes().to_vec())];
+        assert_eq!(told(&mut server, &mut player), one, "its id, once");
+        assert!(told(&mut server, &mut player).is_empty(), "not again by itself");
+        assert_eq!(feed(&mut server, &one_record(false, 5, true, &[1])), 0);
+        assert_eq!(told(&mut server, &mut player), one, "still failing: told again");
+        assert_eq!(feed(&mut server, &one_record(false, 6, false, &[60])), 1, "sent whole: back");
+        assert!(told(&mut server, &mut player).is_empty());
     }
 
     /// Mailbox frames that come out of order are put back in order: the

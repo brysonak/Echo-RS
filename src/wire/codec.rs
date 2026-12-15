@@ -582,9 +582,22 @@ pub struct MessageDecoder {
     /// Records skipped: an id never seen in full, or a delta on a payload
     /// this decoder doesn't have (the frame before was lost or dropped).
     pub undecoded: u64,
+    /// The ids of those records since they were last taken, newest first,
+    /// for the sender to be told (`SBroadcasterMsgEncodingFailEvent`).
+    pub failed: Vec<u64>,
 }
 
+/// Most ids waiting in `MessageDecoder::failed`.
+const FAILED_CAP: usize = 64;
+
 impl MessageDecoder {
+    fn fail(&mut self, id: u64) {
+        self.undecoded += 1;
+        if self.mailbox && self.failed.len() < FAILED_CAP && !self.failed.contains(&id) {
+            self.failed.insert(0, id);
+        }
+    }
+
     /// A reliable-channel (`false`) or mailbox-channel (`true`) decoder:
     /// mailbox records carry a key after the type.
     pub fn new(mailbox: bool) -> Self {
@@ -594,6 +607,7 @@ impl MessageDecoder {
             ids: TwoGen::new(ID_CAP, usize::MAX, |_| 0),
             prev: TwoGen::new(ID_CAP, BASE_BYTES_CAP, |(_, w)| w.len() * 4),
             undecoded: 0,
+            failed: Vec::new(),
         }
     }
 
@@ -660,7 +674,7 @@ impl MessageDecoder {
             }
             if !rec.fresh {
                 let Some(&(t, k)) = self.ids.get(&rec.id) else {
-                    self.undecoded += 1;
+                    self.fail(rec.id);
                     r.skip(rec.bits as usize);
                     continue;
                 };
@@ -677,7 +691,7 @@ impl MessageDecoder {
             let mut words = match (self.prev.take(&rec.id), rec.relative) {
                 (Some((f, w)), true) if (f.wrapping_add(1) & 0x3f) == (rec.frame & 0x3f) => w,
                 (_, true) => {
-                    self.undecoded += 1;
+                    self.fail(rec.id);
                     r.skip(rec.bits as usize);
                     continue;
                 }
@@ -725,12 +739,12 @@ impl MessageDecoder {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// One encoded mailbox frame with a single record of id 1: its 32-bit
     /// words given as bit differences from the base (or from zero).
-    fn one_record(fresh: bool, frame: u32, relative: bool, diffs: &[u32]) -> Vec<u8> {
+    pub(crate) fn one_record(fresh: bool, frame: u32, relative: bool, diffs: &[u32]) -> Vec<u8> {
         let mut payload = BitWriter::default();
         for d in diffs {
             write_word(&mut payload, *d);

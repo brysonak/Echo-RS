@@ -4740,7 +4740,7 @@ impl Session {
             self.departed.insert(x, Departed { at: now, team: p.team, stats: p.stats, extra: p.extra, cstats: p.cstats });
         }
         let l = p.t.stats;
-        info!(%addr, slot = p.slot, players = self.player_count(), ping_ms = ?p.t.ping_us().map(|u| (u + 500) / 1000), loss_pct = format_args!("{:.1}", l.loss_pct()), net_loss_pct = format_args!("{:.1}", l.net_loss_pct()), late = l.mb_late, resends = l.resends, dropped_here = l.bad_mac + l.bad_iv + l.bad_decrypt, stalls_50ms = l.mb_stalls, undecoded = l.undecoded, stalled_ms = l.mb_stall_ms, same_pose_pct = format_args!("{:.1}", same_pct(p.poses_same, p.poses)), "player left");
+        info!(%addr, slot = p.slot, players = self.player_count(), ping_ms = ?p.t.ping_us().map(|u| (u + 500) / 1000), loss_pct = format_args!("{:.1}", l.loss_pct()), net_loss_pct = format_args!("{:.1}", l.net_loss_pct()), late = l.mb_late, resends = l.resends, dropped_here = l.bad_mac + l.bad_iv + l.bad_decrypt, stalls_50ms = l.mb_stalls, undecoded = l.undecoded, told = l.told, stalled_ms = l.mb_stall_ms, same_pose_pct = format_args!("{:.1}", same_pct(p.poses_same, p.poses)), "player left");
         self.last_activity = Instant::now();
     }
 

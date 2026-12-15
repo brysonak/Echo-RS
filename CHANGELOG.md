@@ -3,6 +3,19 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.7.2 (2026-12-15)
+
+### Fixed
+- A player's body no longer stays frozen for others after a lag spike while
+  the disc in their hand moves on. The game sends most updates as changes on
+  the one before. When one was lost, the server could not use the ones after
+  it and never said so, so the game kept sending changes, for 15 seconds or
+  more. The server now tells the game which updates it could not read, as
+  the native server does, and the game sends those whole.
+
+### Logging
+- `told` in the "player left" lines: how often that player's game was told.
+
 ## 0.7.1 (2026-12-15)
 
 ### Added
