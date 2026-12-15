@@ -226,6 +226,11 @@ const PEER_TIMEOUT: Duration = Duration::from_secs(12);
 /// 2026-11-16, never sent 0xf in 260k disc states or 70 grants. At 0xf the
 /// clients, which wrap at 0xe themselves, no longer matched the server.
 const DISC_COUNTS: u32 = 15;
+/// How far (m) a game may report the goal-pinned disc from its pin before
+/// the server makes that game snap back to it.
+const PIN_SLIP_M: f32 = 0.05;
+/// The least time between two such snaps.
+const PIN_REBUMP: Duration = Duration::from_millis(500);
 const ENTRANT_HEADER: usize = 0x68;
 
 const TEAM_BLUE: u8 = 0;
@@ -943,6 +948,8 @@ struct Arena {
     disc_resets: u32,
     /// The disc holder's own reset count, from its last transform.
     client_resets: Option<u32>,
+    /// When a game last had to be snapped back to the goal-pinned disc.
+    pin_bumped: Option<Instant>,
     /// The last player the server granted the disc to (handle).
     granted: u32,
     /// The holder's last forwarded disc state (64 bytes, still moving).
@@ -1004,6 +1011,10 @@ struct Arena {
     next_goal_call: Option<u64>,
     shot_due: Option<u64>,
     last_call: u64,
+    /// Announcer lines sent, with the frame each last went out.
+    said: Vec<(u64, u64)>,
+    /// The frame the last announcer line went out.
+    last_said: Option<u64>,
     stun_frames: VecDeque<u64>,
     rampage_until: u64,
     /// No pass call before this tick.
@@ -1064,6 +1075,7 @@ impl Arena {
             goal_flight: 0,
             goal_watch: None,
             client_resets: None,
+            pin_bumped: None,
             goals_armed: false,
             schedule: Vec::new(),
             min_per_team,
@@ -1090,6 +1102,8 @@ impl Arena {
             next_goal_call: None,
             shot_due: None,
             last_call: 0,
+            said: Vec::new(),
+            last_said: None,
             stun_frames: VecDeque::new(),
             rampage_until: 0,
             pass_quiet_until: 0,
@@ -1143,18 +1157,23 @@ impl Arena {
         }
         match stat {
             Stat::ShotsOnGoal => self.shot_due = Some(self.tick + (an::SHOT_WAIT_S * frame_hz() as f32) as u64),
-            Stat::Saves => self.soon.push(say(an::save())),
+            Stat::Saves => {
+                let c = self.fresh(an::save);
+                self.soon.push(say(c));
+            }
             Stat::Interceptions => {
                 let table: &[u64] = match team {
                     TEAM_BLUE => &an::INTERCEPTION_BLUE,
                     TEAM_ORANGE => &an::INTERCEPTION_ORANGE,
                     _ => return,
                 };
-                self.at(later, say(an::pick(table)));
+                let c = self.fresh(|| an::pick(table));
+                self.at(later, say(c));
             }
             Stat::Steals => {
                 self.soon.push(say(an::STEAL_SOUND));
-                self.at(later, say(an::pick(&an::STEAL)));
+                let c = self.fresh(|| an::pick(&an::STEAL));
+                self.at(later, say(c));
             }
             _ => {}
         }
@@ -1164,15 +1183,43 @@ impl Arena {
     /// jousts, punches): none within `MINOR_GAP_S` of another, and only in
     /// play.
     /// Whether it was called.
-    fn minor_call(&mut self, delay_s: f32, call: u64) -> bool {
+    fn minor_call(&mut self, delay_s: f32, call: impl Fn() -> u64) -> bool {
         let gap = (super::announcer::MINOR_GAP_S * frame_hz() as f32) as u64;
         if self.phase != Phase::Playing || (self.last_call > 0 && self.tick < self.last_call + gap) {
+            return false;
+        }
+        let call = self.fresh(call);
+        if self.said_lately(call, self.tick) {
             return false;
         }
         self.last_call = self.tick;
         let at = self.tick + (delay_s * frame_hz() as f32).round() as u64;
         self.at(at, Act::Event(call, MOD_ANNOUNCER, FILTER_ALL_ALT));
         true
+    }
+
+    /// Whether `call` went out within `REPEAT_S` before frame `at`.
+    fn said_lately(&self, call: u64, at: u64) -> bool {
+        let window = (super::announcer::REPEAT_S * frame_hz() as f32) as u64;
+        self.said.iter().any(|(c, t)| *c == call && at < t + window)
+    }
+
+    /// A line from `pick` not said in the last `REPEAT_S`: other lines go
+    /// first. With every line said lately, the one said longest ago (the
+    /// send then drops it if that is still too recent).
+    fn fresh(&self, pick: impl Fn() -> u64) -> u64 {
+        let when = |c: u64| self.said.iter().find(|(x, _)| *x == c).map_or(0, |e| e.1);
+        let mut best = pick();
+        for _ in 0..32 {
+            if !self.said_lately(best, self.tick) {
+                return best;
+            }
+            let c = pick();
+            if when(c) < when(best) {
+                best = c;
+            }
+        }
+        best
     }
 
     /// A long pass caught: one of the pass lines, unless one was said in the
@@ -1182,7 +1229,7 @@ impl Arena {
         if self.tick < self.pass_quiet_until {
             return;
         }
-        if self.minor_call(0.0, an::pick_cue(&[&an::PASS])) {
+        if self.minor_call(0.0, || an::pick_cue(&[&an::PASS])) {
             self.pass_quiet_until = self.tick + (an::PASS_COOLDOWN_S * frame_hz() as f32) as u64;
         }
     }
@@ -1206,8 +1253,9 @@ impl Arena {
             self.stun_frames.clear();
             self.rampage_until = t + (an::RAMPAGE_COOLDOWN_S * hz) as u64;
             self.last_call = t;
-            self.at(t + (an::PUNCH_DELAY_S * hz).round() as u64, Act::Event(an::pick_cue(&[&an::RAMPAGE]), MOD_ANNOUNCER, FILTER_ALL_ALT));
-        } else if t >= self.punch_until && self.minor_call(an::PUNCH_DELAY_S, an::punch()) {
+            let c = self.fresh(|| an::pick_cue(&[&an::RAMPAGE]));
+            self.at(t + (an::PUNCH_DELAY_S * hz).round() as u64, Act::Event(c, MOD_ANNOUNCER, FILTER_ALL_ALT));
+        } else if t >= self.punch_until && self.minor_call(an::PUNCH_DELAY_S, an::punch) {
             self.punch_until = t + (an::PUNCH_COOLDOWN_S * hz) as u64;
         }
     }
@@ -1505,7 +1553,10 @@ impl Arena {
         self.at(g + 1, Act::Countdown(celebrate));
         // Native (mp_announcer_server_state, nevt_game_score): one line at
         // random from the points' table.
-        let call = self.next_goal_call.take().unwrap_or_else(|| super::announcer::pick(super::announcer::goal_table(points)));
+        let call = match self.next_goal_call.take() {
+            Some(c) if !self.said_lately(c, self.tick) => c,
+            _ => self.fresh(|| super::announcer::pick(super::announcer::goal_table(points))),
+        };
         self.shot_due = None;
         self.last_call = g;
         self.at(g + 1, ev13(call, MOD_ANNOUNCER));
@@ -3271,8 +3322,11 @@ impl Session {
             let key = key + (slot + 1) * VOICE_SLOT_STRIDE;
             match self.voice_team(from) {
                 Some(team) => {
+                    // Spectators still hear both teams: their game picks
+                    // which they listen to (F6 blue, F7 orange).
                     for (a, p) in self.peers.iter_mut() {
-                        if *a != from && p.stage == Stage::Joined && p.team == team {
+                        let watching = p.team == TEAM_SPECTATOR || p.team == TEAM_MODERATOR;
+                        if *a != from && p.stage == Stage::Joined && (p.team == team || watching) {
                             p.t.queue_mailbox(ty, key, d);
                         }
                     }
@@ -3965,7 +4019,7 @@ impl Session {
                     p.extra.jousts_won += 1;
                     let blue = p.team == TEAM_BLUE;
                     if matches!(p.team, TEAM_BLUE | TEAM_ORANGE) {
-                        self.arena.minor_call(0.0, super::announcer::joust(blue));
+                        self.arena.minor_call(0.0, || super::announcer::joust(blue));
                     }
                 }
                 self.note_takeover(from, new_owner, self.arena.disc_resets, stamp as u32);
@@ -4127,6 +4181,25 @@ impl Session {
         }
     }
 
+    /// After a goal the disc never moves until the relaunch. A game whose
+    /// own disc count is not behind the server's keeps flying its own copy
+    /// (a lagging player's, mid-grab at the goal): the disc moved in the
+    /// goal for them and whoever they then sent it to. When one reports the
+    /// disc off the pin, the server's count goes past theirs, so their game
+    /// snaps to the pinned disc (at most twice a second).
+    fn keep_pinned(&mut self, from: SocketAddr, pin: (i32, i32, i32), at: [i32; 3], count: u32) {
+        let off = [at[0] - pin.0, at[1] - pin.1, at[2] - pin.2].iter().map(|v| (*v as f32 / 1000.0).powi(2)).sum::<f32>().sqrt();
+        if off < PIN_SLIP_M || resets_ahead(self.arena.disc_resets, count) {
+            return;
+        }
+        if self.arena.pin_bumped.is_some_and(|t| t.elapsed() < PIN_REBUMP) {
+            return;
+        }
+        self.arena.pin_bumped = Some(Instant::now());
+        self.arena.disc_resets = (count + 1) % DISC_COUNTS;
+        info!(%from, off_m = off, count, resets = self.arena.disc_resets, "a game moved the disc pinned in the goal: count moved past theirs");
+    }
+
     /// A player handle (`gen << 16 | slot`) still names a joined player.
     fn handle_present(&self, h: u32) -> bool {
         let slot = (h & 0xffff) as usize;
@@ -4150,7 +4223,11 @@ impl Session {
         // While the server holds the disc (goal, relaunch) clients' copies
         // are ignored; in play, the first player to hold it takes it over.
         let free_play = (self.arena.private && self.arena.phase == Phase::Waiting) || self.arena.disc_loose;
-        if self.arena.frozen.is_some() || (self.arena.server_disc && self.arena.phase != Phase::Playing && !free_play) {
+        if let Some(pin) = self.arena.frozen {
+            self.keep_pinned(from, pin, [x, y, depth], u32::from(d[24]) & 0xf);
+            return;
+        }
+        if self.arena.server_disc && self.arena.phase != Phase::Playing && !free_play {
             return;
         }
         // The disc's owner simulates it; every other client's copy is a
@@ -4424,7 +4501,7 @@ impl Session {
                 p.extra.clears += 1;
                 let blue = p.team == TEAM_BLUE;
                 let a = &mut self.arena;
-                if a.tick >= a.clear_quiet_until && a.minor_call(0.0, an::clear(blue)) {
+                if a.tick >= a.clear_quiet_until && a.minor_call(0.0, || an::clear(blue)) {
                     a.clear_quiet_until = a.tick + (an::CLEAR_COOLDOWN_S * frame_hz() as f32) as u64;
                 }
             }
@@ -4441,7 +4518,7 @@ impl Session {
                 if matches!(stat, Stat::Steals | Stat::Interceptions) && pickups.iter().any(|&(s, _)| s == slot) {
                     // A loose disc picked up, not one taken from a hand.
                     self.arena.shot_due = None;
-                    self.arena.minor_call(0.0, an::possession(team == TEAM_BLUE));
+                    self.arena.minor_call(0.0, || an::possession(team == TEAM_BLUE));
                 } else {
                     self.arena.announce_stat(stat, team);
                 }
@@ -5465,6 +5542,10 @@ impl Session {
             *at = if *at >= tick { new_tick + scale(*at - tick) } else { scale(*at) };
         }
         a.tick = new_tick;
+        for (_, t) in &mut a.said {
+            *t = scale(*t);
+        }
+        a.last_said = a.last_said.map(scale);
         for p in self.peers.values_mut() {
             let v = &mut p.stats.v[Stat::PossessionTime as usize];
             *v = (u64::from(*v) * new / old.max(1)) as u32;
@@ -5506,7 +5587,7 @@ impl Session {
         // A shot on goal that nothing else answered: our miss call.
         if self.arena.shot_due.is_some_and(|t| f >= t) {
             self.arena.shot_due = None;
-            self.arena.minor_call(0.0, super::announcer::pick_cue(&[&super::announcer::SHOT_ON_GOAL]));
+            self.arena.minor_call(0.0, || super::announcer::pick_cue(&[&super::announcer::SHOT_ON_GOAL]));
         }
         // Due actions, in schedule order.
         let mut due = std::mem::take(&mut self.arena.soon);
@@ -5526,6 +5607,24 @@ impl Session {
                     self.arena.state = s;
                 }
                 Act::Event(sym, module, filter) => {
+                    if module == MOD_ANNOUNCER && sym != super::announcer::STEAL_SOUND {
+                        let a = &mut self.arena;
+                        // One line at a time: one due while another is
+                        // still playing waits for it to finish.
+                        let gap = (super::announcer::LINE_GAP_S * frame_hz() as f32) as u64;
+                        if let Some(last) = a.last_said.filter(|l| f < l + gap) {
+                            a.schedule.push((last + gap, act));
+                            continue;
+                        }
+                        // No line again within `REPEAT_S`.
+                        if a.said_lately(sym, f) {
+                            debug!(line = format_args!("{sym:#018x}"), "announcer line said lately: skipped");
+                            continue;
+                        }
+                        a.said.retain(|(c, _)| *c != sym);
+                        a.said.push((sym, f));
+                        a.last_said = Some(f);
+                    }
                     if sym == EV_RETURN_TO_LOBBY && !self.arena.private {
                         self.public_match_over();
                     }
@@ -8297,6 +8396,23 @@ mod server_mute_tests {
         assert!(s.team_only_voice());
         s.on_mailbox(a, VOIP, 0, &[1, 2, 3]);
         assert_eq!((heard(&s, b), heard(&s, c)), (2, 1), "teammate only");
+        // A spectator hears both teams (their game's F6/F7 picks one).
+        let w: SocketAddr = "10.0.0.4:1".parse().unwrap();
+        let mut p = joined_peer(Uuid::from_u128(4));
+        p.team = TEAM_SPECTATOR;
+        s.peers.insert(w, p);
+        s.on_mailbox(a, VOIP, 0, &[1, 2, 3]);
+        s.on_mailbox(c, VOIP, 0, &[1, 2, 3]);
+        assert_eq!(heard(&s, w), 2, "spectator: blue and orange");
+        assert_eq!((heard(&s, b), heard(&s, c)), (3, 1), "players: still team-only");
+        s.peers.remove(&w);
+        for q in s.peers.values_mut() {
+            q.t.queued_mailbox.retain(|m| m.0 != VOIP);
+        }
+        s.on_mailbox(a, VOIP, 0, &[1, 2, 3]);
+        s.on_mailbox(a, VOIP, 0, &[1, 2, 3]);
+        assert_eq!((heard(&s, b), heard(&s, c)), (2, 0));
+        s.peers.get_mut(&c).unwrap().t.queued_mailbox.push((VOIP, 0, vec![]));
 
         s.arena.phase = Phase::Goal; // between rounds of a best of 3
         s.on_mailbox(a, VOIP, 0, &[1, 2, 3]);
@@ -9512,6 +9628,66 @@ mod server_mute_tests {
             assert_eq!(s.peers[&a[0]].extra.jousts_won, u32::from(joust), "grab at {depth} mm");
             assert!(!s.arena.joust_open, "the first grab closes it either way");
         }
+    }
+
+    /// The announcer: a line due while another just went out waits for it
+    /// (no cutting off); the same line twice within `REPEAT_S` goes once;
+    /// a pick prefers lines not said lately.
+    #[test]
+    fn the_announcer_never_talks_over_himself_or_repeats() {
+        use super::super::announcer as an;
+        let (mut s, _) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        let hz = frame_hz();
+        let (x, y) = (an::SAVE[0], an::SAVE[1]);
+        let t0 = s.arena.tick + 1;
+        for c in [x, y, x] {
+            s.arena.at(t0, Act::Event(c, MOD_ANNOUNCER, FILTER_ALL_ALT));
+        }
+        let mut sent = Vec::new();
+        for _ in 0..(10 * hz) {
+            let before = s.arena.last_said;
+            s.arena_rules();
+            if s.arena.last_said != before {
+                let f = s.arena.last_said.unwrap();
+                sent.push((f, s.arena.said.iter().find(|e| e.1 == f).unwrap().0));
+            }
+        }
+        assert_eq!(sent.len(), 2, "x, then y; x again was said lately: {sent:?}");
+        assert_eq!(sent[0].1, x);
+        assert_eq!(sent[1].1, y);
+        assert!(sent[1].0 - sent[0].0 >= (an::LINE_GAP_S * hz as f32) as u64, "y waited for x");
+        // Picks go to lines not said lately.
+        for _ in 0..50 {
+            assert_ne!(s.arena.fresh(|| an::pick(&an::SAVE[..3])), x);
+        }
+        // Past REPEAT_S, x may go again.
+        s.arena.tick += (an::REPEAT_S * hz as f32) as u64;
+        assert!(!s.arena.said_lately(x, s.arena.tick));
+    }
+
+    /// After a goal the disc stays on its pin: a game still flying its own
+    /// copy (its disc count not behind the server's) is sent a count past
+    /// its own, so it snaps back; one already on the pin changes nothing.
+    #[test]
+    fn a_scored_disc_never_moves_in_the_goal() {
+        let (mut s, shooter, _) = shot_on_goal(40, 40);
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        let pin = s.arena.frozen.expect("a goal");
+        let mut on_pin = disc_state(0, pin.2, 1_012_000);
+        msg::write_disc_transform((&mut on_pin[..]).try_into().unwrap(), pin.0, pin.1, pin.2);
+        let count = s.arena.disc_resets;
+        on_pin[24] = count as u8;
+        s.on_mailbox(shooter, PHYSICS, 8, &on_pin);
+        assert_eq!((s.arena.disc_resets, s.arena.frozen), (count, Some(pin)), "on the pin: nothing to do");
+        // Their game has the disc moving on in the goal, at the same count.
+        let mut drifting = disc_state(0, pin.2 + 800, 1_013_000);
+        drifting[24] = count as u8;
+        s.on_mailbox(shooter, PHYSICS, 9, &drifting);
+        assert_eq!(s.arena.frozen, Some(pin), "the pin never moves");
+        assert!(resets_ahead(s.arena.disc_resets, count), "the count went past theirs");
+        let bumped = s.arena.disc_resets;
+        s.on_mailbox(shooter, PHYSICS, 10, &drifting);
+        assert_eq!(s.arena.disc_resets, bumped, "not again at once");
     }
 
     /// 2-pointers off: a zone 0 goal (here, no throw seen: a dunk) doesn't

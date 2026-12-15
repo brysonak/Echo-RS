@@ -423,6 +423,13 @@ pub const SHOT_WAIT_S: f32 = 3.5;
 /// within this long of another.
 pub const MINOR_GAP_S: f32 = 2.0;
 
+/// No announcer line goes out again within this long of its last time;
+/// a different line from its table is picked first.
+pub const REPEAT_S: f32 = 20.0;
+/// The least time between two of the server's announcer lines, so one
+/// doesn't cut off the one before (the next waits).
+pub const LINE_GAP_S: f32 = 2.5;
+
 /// One uniform pick across `tables`.
 pub fn pick_cue(tables: &[&[Cue]]) -> u64 {
     let n: usize = tables.iter().map(|t| t.len()).sum();

@@ -3,6 +3,20 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.6.8 (2026-12-15)
+
+### Fixed
+- Spectators hear both teams again when team-only voice is on, so F6 and
+  F7 (listen to blue, listen to orange) work. Players still hear only their
+  own team.
+- A scored disc stays still in the goal until the relaunch. A player's game
+  that kept flying its own copy there (its disc count not behind the
+  server's) is made to snap back to the pinned disc.
+- The announcer is less repetitive: no line of his plays again within 20 s,
+  and a pick prefers lines he hasn't said lately. A line due while another
+  of his is still playing waits 2.5 s from its start instead of cutting
+  it off.
+
 ## 0.6.7 (2026-12-15)
 
 ### Fixed
