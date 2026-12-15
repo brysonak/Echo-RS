@@ -165,6 +165,10 @@ pub const LOBBY_BARRIER_VARS: [(u16, u64); 11] = [
 /// where it started.
 const SILENCE: Duration = Duration::from_secs(2);
 
+/// An object nobody has touched for this long goes back where it started,
+/// as native's lobby does every 5 minutes.
+const RESPAWN_UNTOUCHED: Duration = Duration::from_secs(5 * 60);
+
 // -- The quarter court's goal ------------------------------------------------
 //
 // The goal is `mpl_arena_goal_di_i705` (lobby.fbx): a ring of radius 1.555 m
@@ -437,9 +441,29 @@ struct Entry {
     /// No client's, still moving: the server flies it (position m,
     /// velocity m/s, last stepped), as `disc_sim`.
     sim: Option<([f32; 3], [f32; 3], Instant)>,
+    /// Where it starts (the native server's first record of it).
+    home: Record,
+    /// When a client last had it, or it last moved.
+    touched: Instant,
 }
 
 impl Entry {
+    fn new(record: Record, owner: Option<SocketAddr>) -> Self {
+        let heard = owner.map(|_| Instant::now());
+        Self { record, owner, heard, sim: None, home: record, touched: Instant::now() }
+    }
+
+    /// Back where it started, at rest. Its touch generation stays: clients
+    /// count grants on from it.
+    fn go_home(&mut self) {
+        let generation = field(&self.record, 0, ASLEEP);
+        self.record = self.home;
+        set_field(&mut self.record, 0, ASLEEP, generation);
+        set_bit(&mut self.record, ASLEEP, true);
+        self.sim = None;
+        self.touched = Instant::now();
+    }
+
     /// No client's any more: where it was last reported, at rest, or still
     /// moving at its last velocity in the server's physics.
     fn release(&mut self) {
@@ -453,6 +477,7 @@ impl Entry {
             set_velocity(&mut self.record, [0.0; 3]);
         }
         set_bit(&mut self.record, ASLEEP, !moving);
+        self.touched = Instant::now();
     }
 
     /// One step of a released object's flight: off the lobby's surfaces,
@@ -460,7 +485,16 @@ impl Entry {
     fn fly(&mut self, now: Instant) {
         let Some((p, v, at)) = self.sim else { return };
         let dt = now.saturating_duration_since(at).as_secs_f32();
-        let (p, v) = super::disc_sim::step(super::walls::solid(super::msg::LEVEL_SOCIAL), p, v, dt);
+        let walls = super::walls::solid(super::msg::LEVEL_SOCIAL);
+        let (p, v) = super::disc_sim::step(walls, p, v, dt);
+        // Out through a gap in the lobby's collision (a window, a doorway's
+        // barrier the server has no shape for): it would fly on for ever.
+        if walls.is_some_and(|w| !w.contains(p)) {
+            tracing::debug!(entry = entry_of(&self.record), at = ?p, "lobby object left the lobby: back where it started");
+            self.go_home();
+            return;
+        }
+        self.touched = now;
         set_position(&mut self.record, p.map(f64::from));
         set_velocity(&mut self.record, v.map(f64::from));
         let stopped = v == [0.0; 3];
@@ -520,7 +554,7 @@ impl Props {
     pub fn new() -> Self {
         let sets = baselines()
             .iter()
-            .map(|(id, key_base, d)| Set { id: *id, key_base: *key_base, entries: records(d).into_iter().map(|record| Entry { record, owner: None, heard: None, sim: None }).collect() })
+            .map(|(id, key_base, d)| Set { id: *id, key_base: *key_base, entries: records(d).into_iter().map(|record| Entry::new(record, None)).collect() })
             .collect();
         let mut p = Self { sets, pilot: None, flight: None, fury_home: [0.0; 3], vars: Vec::new(), vars_changed: false, qc: QuarterCourt::default(), qc_holder: None };
         p.fury_home = p.entry(FURY).map_or([0.0; 3], |e| position(&e.record));
@@ -645,6 +679,7 @@ impl Props {
                 e.fly(now);
             }
         }
+        self.respawn_untouched(now);
         let held = self.entry(FURY_CONTROLLER).filter(|c| c.owner.is_some() && bit(&c.record, HELD)).map(|c| (c.owner, rotation(&c.record)));
         // The engine stops with the hand that started it.
         if self.pilot.is_some() && held.map(|h| h.0) != Some(self.pilot) {
@@ -732,8 +767,9 @@ impl Props {
                     e.owner = Some(from);
                     e.heard = now;
                     e.sim = None;
+                    e.touched = Instant::now();
                 }
-                None => set.entries.push(Entry { record, owner: Some(from), heard: now, sim: None }),
+                None => set.entries.push(Entry::new(record, Some(from))),
             }
         }
     }
@@ -780,6 +816,28 @@ impl Props {
             self.qc.hold_until = None;
             self.qc.round_start = true;
             self.set_var(super::msg::VAR_GAME_STATE, super::msg::ST_PLAYING);
+        }
+    }
+
+    /// Objects nobody has had for `RESPAWN_UNTOUCHED`, away from where
+    /// they start, go back there (the Fury too, unless it is flying).
+    fn respawn_untouched(&mut self, now: Instant) {
+        let flying = self.flight.is_some() || self.pilot.is_some();
+        for s in &mut self.sets {
+            let fury_set = s.id == FURY_SET;
+            for e in s.entries.iter_mut() {
+                if fury_set && entry_of(&e.record) == FURY && flying {
+                    e.touched = now;
+                    continue;
+                }
+                if e.owner.is_some() || e.sim.is_some() {
+                    continue;
+                }
+                if now.saturating_duration_since(e.touched) >= RESPAWN_UNTOUCHED && position(&e.record) != position(&e.home) {
+                    tracing::debug!(set = format_args!("{:08x}", s.id), entry = entry_of(&e.record), "lobby object untouched for 5 minutes: back where it started");
+                    e.go_home();
+                }
+            }
         }
     }
 
@@ -891,6 +949,35 @@ mod tests {
         p.forget(addr());
         let e = p.sets.iter().flat_map(|s| &s.entries).find(|e| entry_of(&e.record) == entry_of(&r)).expect("entry");
         assert!(e.sim.is_none() && bit(&e.record, ASLEEP));
+    }
+
+    /// An object that leaves the lobby through a gap in its collision goes
+    /// back where it started instead of flying on for ever, and one left
+    /// lying somewhere goes back after 5 minutes untouched.
+    #[test]
+    fn lost_and_forgotten_objects_go_back_where_they_started() {
+        let mut p = Props::new();
+        let e = &mut p.sets[0].entries[0];
+        let home = position(&e.home);
+        // Thrown straight up from far above the lobby's roof.
+        set_position(&mut e.record, [home[0], 500.0, home[2]]);
+        set_velocity(&mut e.record, [0.0, 10.0, 0.0]);
+        e.release();
+        let now = Instant::now() + Duration::from_millis(20);
+        p.step(now);
+        let e = &p.sets[0].entries[0];
+        assert!(e.sim.is_none() && position(&e.record) == home && bit(&e.record, ASLEEP), "home, at rest");
+
+        // Left lying somewhere: nothing at 4 minutes, home at 5.
+        let e = &mut p.sets[0].entries[1];
+        let home = position(&e.home);
+        let away = [home[0] + 1.0, home[1], home[2]];
+        set_position(&mut e.record, away);
+        let t0 = e.touched;
+        p.step(t0 + Duration::from_secs(240));
+        assert_eq!(position(&p.sets[0].entries[1].record), away, "not yet");
+        p.step(t0 + RESPAWN_UNTOUCHED);
+        assert_eq!(position(&p.sets[0].entries[1].record), home, "back");
     }
 
     fn addr() -> SocketAddr {
@@ -1200,3 +1287,4 @@ mod tests {
         }
     }
 }
+

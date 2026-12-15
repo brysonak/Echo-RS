@@ -579,6 +579,12 @@ impl Transport {
     }
 
     /// The peer's send interval (µs): median gap between its mailbox frames.
+    /// Tests: the peer's frames came this many µs apart.
+    #[cfg(test)]
+    pub fn set_frame_gap_for_test(&mut self, us: u32) {
+        self.mb_gaps = std::iter::repeat_n(us, 16).collect();
+    }
+
     pub fn client_frame_us(&self) -> u32 {
         if self.mb_gaps.len() < 8 {
             return 0;

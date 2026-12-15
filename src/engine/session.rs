@@ -420,6 +420,14 @@ struct Peer {
     poses_same: u64,
     pose_prev: Option<Vec<u8>>,
     poses_logged: (u64, u64),
+    /// This player's state frames waiting to go to the others, evenly
+    /// spaced (`pace_mailbox`): (when, the frame's messages). And when the
+    /// last one went.
+    paced: VecDeque<(Instant, Vec<DecodedMessage>)>,
+    paced_last: Option<Instant>,
+    /// Frames that waited, and how long in all (ms), since the last link line.
+    paced_n: u64,
+    paced_ms: u64,
     /// Combat match totals.
     cstats: CombatStats,
     /// A hand on the payload (the client's touch state).
@@ -485,6 +493,18 @@ const LOSSY_HOLD: Duration = Duration::from_secs(5);
 /// A `PLAYER_STATE`'s pose starts here, past its slot, object and stamp
 /// (`replay::decode_pose` reads from bit 128).
 const POSE_FROM: usize = 16;
+/// A player's state frames go to the others at most this fraction of their
+/// usual frame gap apart: frames that came in a clump go out spaced, as
+/// they were sent, instead of all at once after a freeze. A player whose
+/// frames come steadily is never held (their gaps are the usual one).
+const PACE_FRACTION: f32 = 0.8;
+/// Only a frame that came this fraction of the usual gap or less after the
+/// last one is a clump and held: a steady player's frames, whose gaps vary
+/// a little, are never held.
+const CLUMP_FRACTION: f32 = 0.3;
+/// Frames held longer than this are let go at once (the player has stalled
+/// so long that catching up beats being behind).
+const PACE_MAX: Duration = Duration::from_millis(100);
 /// Percent of a player's poses that repeat the one before, from `same`
 /// of `all`.
 fn same_pct(same: u64, all: u64) -> f32 {
@@ -607,6 +627,10 @@ impl Peer {
             poses_same: 0,
             pose_prev: None,
             poses_logged: (0, 0),
+            paced: VecDeque::new(),
+            paced_last: None,
+            paced_n: 0,
+            paced_ms: 0,
             cstats: CombatStats::default(),
             on_payload: false,
             last_stun: None,
@@ -705,6 +729,12 @@ const VAR_OT_ROUND: u64 = 0x06cb_b12f_de97_0676;
 const SD_NEW_ROUND_SECS: f32 = 5.0;
 /// From a public match's return to lobby to the session's end, when
 /// everyone has gone by then.
+/// Players joining a public arena match within this of each other, for the
+/// same team, are taken for one party: the team cap lets them stay together.
+const PARTY_WINDOW: Duration = Duration::from_secs(15);
+/// Seconds before the end of the personal stats count that a public
+/// arena match sends everyone back to the lobby.
+const RETURN_EARLY: u64 = 1;
 const PUBLIC_END_GRACE: Duration = Duration::from_secs(5);
 /// After `PUBLIC_END_GRACE`, how long players still connected get to leave on
 /// their own before the session ends on them. Native never disconnects them:
@@ -1775,6 +1805,9 @@ impl Arena {
                 _ => None,
             };
             if let Some(e) = e {
+                // The return to the lobby goes a second before the count
+                // ends (42 s on, not 43 s): the games start back sooner.
+                let at = if e == EV_RETURN_TO_LOBBY { *at - RETURN_EARLY * frame_hz() } else { *at };
                 self.at(f + at, ev(e));
             }
         }
@@ -2615,8 +2648,68 @@ impl Session {
         for m in rx.reliable {
             self.on_message(from, m, true);
         }
-        for m in rx.mailbox {
-            self.on_message(from, m, false);
+        self.pace_mailbox(from, rx.mailbox);
+    }
+
+    /// One state frame from a player: handled now, or, if it came sooner
+    /// after the last than `PACE_FRACTION` of their usual frame gap (a
+    /// clump after a stall), held until then (`release_paced`). Everything
+    /// the server does with a player's states, relaying them included,
+    /// then sees them in order and evenly spaced.
+    fn pace_mailbox(&mut self, from: SocketAddr, msgs: Vec<DecodedMessage>) {
+        if msgs.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let Some(p) = self.peers.get_mut(&from) else { return };
+        let gap = p.t.client_frame_us();
+        if p.stage != Stage::Joined || gap == 0 {
+            for m in msgs {
+                self.on_message(from, m, false);
+            }
+            return;
+        }
+        let step = Duration::from_micros((gap as f32 * PACE_FRACTION) as u64);
+        let clump = Duration::from_micros((gap as f32 * CLUMP_FRACTION) as u64);
+        let steady = p.paced.is_empty() && p.paced_last.is_none_or(|t| now.saturating_duration_since(t) >= clump);
+        let after = p.paced.back().map(|(t, _)| *t).or(p.paced_last);
+        let at = if steady { now } else { after.map_or(now, |t| (t + step).max(now)) };
+        if at <= now && p.paced.is_empty() {
+            p.paced_last = Some(now);
+            for m in msgs {
+                self.on_message(from, m, false);
+            }
+            return;
+        }
+        p.paced.push_back((at, msgs));
+        if at - now > PACE_MAX {
+            // Too far behind: everything waiting goes now, in order.
+            let all: Vec<_> = p.paced.drain(..).collect();
+            p.paced_last = Some(now);
+            for (_, msgs) in all {
+                for m in msgs {
+                    self.on_message(from, m, false);
+                }
+            }
+        }
+    }
+
+    /// Paced state frames whose time has come (`pace_mailbox`).
+    fn release_paced(&mut self, now: Instant) {
+        let mut due = Vec::new();
+        for (a, p) in self.peers.iter_mut() {
+            while p.paced.front().is_some_and(|(t, _)| *t <= now) {
+                let (t, msgs) = p.paced.pop_front().expect("front");
+                p.paced_last = Some(t);
+                p.paced_n += 1;
+                p.paced_ms += now.saturating_duration_since(t).as_millis() as u64;
+                due.push((*a, msgs));
+            }
+        }
+        for (from, msgs) in due {
+            for m in msgs {
+                self.on_message(from, m, false);
+            }
         }
     }
 
@@ -3384,7 +3477,24 @@ impl Session {
             // second player always found its team ahead by one. Moving them
             // then split parties. Only team switches keep teams even.
             let has_room = |t: u8| self.peers.iter().filter(|(a, q)| **a != addr && q.stage == Stage::Joined && q.team == t).count() < max_per_team();
+            // Public arena: a joiner who would put their team 2 ahead goes on
+            // the other, unless a party is arriving (someone joined that team,
+            // as asked, moments ago: the matchmaker evens matches by
+            // parties). A lone late joiner made a 5v3.
+            let other = |t: u8| if t == TEAM_BLUE { TEAM_ORANGE } else { TEAM_BLUE };
+            let lopsided = |t: u8| {
+                let n = |x: u8| if x == TEAM_BLUE { b } else { o };
+                let public_arena = self.combat.is_none() && !self.arena.private;
+                let party_arriving = self.peers.iter().any(|(a, q)| {
+                    *a != addr && q.stage == Stage::Joined && q.team == t && q.requested_team == Some(t) && q.joined_at.is_some_and(|j| j.elapsed() <= PARTY_WINDOW)
+                });
+                public_arena && n(t) + 1 >= n(other(t)) + 2 && has_room(other(t)) && !party_arriving
+            };
             match p.requested_team {
+                Some(t @ (TEAM_BLUE | TEAM_ORANGE)) if has_room(t) && lopsided(t) => {
+                    info!(%addr, asked = t, blue = b, orange = o, team = other(t), "joiner would put their team 2 ahead: put on the other");
+                    other(t)
+                }
                 Some(t @ (TEAM_BLUE | TEAM_ORANGE)) if has_room(t) => t,
                 Some(t @ (TEAM_SPECTATOR | TEAM_MODERATOR)) => t,
                 asked => {
@@ -4652,7 +4762,7 @@ impl Session {
     /// map switch and the replication wait after it, loadout saves, the
     /// spectators-only grace and a finished match's end.
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        let peers = self.peers.values().flat_map(|p| [p.t.next_resend_at(), p.loadout_save_at, p.next_resave_at()]).flatten().min();
+        let peers = self.peers.values().flat_map(|p| [p.t.next_resend_at(), p.loadout_save_at, p.next_resave_at(), p.paced.front().map(|(t, _)| *t)]).flatten().min();
         let times = [
             peers,
             self.relay_flush_at,
@@ -4669,6 +4779,7 @@ impl Session {
     /// Work whose time has come: map switches, loadout saves, gear timers,
     /// late balance tables, and reliable resends.
     pub fn timed(&mut self) {
+        self.release_paced(Instant::now());
         self.flush_relays(Instant::now());
         self.watch_spectators(Instant::now());
         self.watch_map_switch(Instant::now());
@@ -4836,10 +4947,9 @@ impl Session {
         // Mailbox frames held for a reordered one that never came.
         let held: Vec<(SocketAddr, Vec<_>)> = self.peers.iter_mut().map(|(a, p)| (*a, p.t.release_held())).filter(|(_, m)| !m.is_empty()).collect();
         for (from, msgs) in held {
-            for m in msgs {
-                self.on_message(from, m, false);
-            }
+            self.pace_mailbox(from, msgs);
         }
+        self.release_paced(Instant::now());
         self.frame += 1;
         self.god_expire();
         if self.rules_gen != super::balance::generation() {
@@ -4966,12 +5076,15 @@ impl Session {
                                 pkts = d.pkts,
                                 stalls_50ms = d.stalls,
                                 undecoded = d.undecoded,
+                                paced = p.paced_n,
+                                paced_avg_ms = if p.paced_n == 0 { 0 } else { p.paced_ms / p.paced_n },
                                 stalled_ms = d.stall_ms,
                                 poses,
                                 same_pose_pct = format_args!("{:.1}", same_pct),
                                 "link: poor (last 30 s)"
                             );
                         }
+                        (p.paced_n, p.paced_ms) = (0, 0);
                         let l = p.t.stats;
                         // Packets this player got per second, and how long
                         // others' state waited here before going to them.
@@ -7643,8 +7756,12 @@ mod server_mute_tests {
     /// that would outnumber the other. Private matches let both happen.
     #[test]
     fn public_matches_keep_teams_even() {
-        let (mut s, _) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_BLUE), (2, TEAM_ORANGE)]);
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_BLUE), (2, TEAM_ORANGE)]);
         assert!(s.public_match());
+        // A blue player who asked for blue joined just now: a party arriving.
+        let q = s.peers.get_mut(&a[1]).unwrap();
+        q.requested_team = Some(TEAM_BLUE);
+        q.joined_at = Some(Instant::now());
         let new: SocketAddr = "10.0.2.1:1".parse().unwrap();
         let mut p = joined_peer(Uuid::from_u128(9));
         p.stage = Stage::AwaitingAccept;
@@ -7667,6 +7784,30 @@ mod server_mute_tests {
         assert_eq!(s.peers[&a[2]].team, TEAM_BLUE);
     }
 
+    /// Public arena: a lone joiner who would put their team 2 ahead plays
+    /// on the other (the 3v4 that became 5v3); one level with it, or 1
+    /// ahead, keeps the team asked for. Private and Combat matches: as asked.
+    #[test]
+    fn a_lone_joiner_cannot_make_a_public_arena_match_lopsided() {
+        let join = |s: &mut Session, n: u128, team: u8| {
+            let addr: SocketAddr = format!("10.0.5.{n}:1").parse().unwrap();
+            let mut p = joined_peer(Uuid::from_u128(300 + n));
+            p.stage = Stage::AwaitingAccept;
+            p.requested_team = Some(team);
+            s.peers.insert(addr, p);
+            s.assign_team(addr);
+            s.peers[&addr].team
+        };
+        let three_four = [(0, TEAM_BLUE), (1, TEAM_BLUE), (2, TEAM_BLUE), (3, TEAM_ORANGE), (4, TEAM_ORANGE), (5, TEAM_ORANGE), (6, TEAM_ORANGE)];
+        let (mut s, _) = arena_with(&three_four);
+        assert_eq!(join(&mut s, 1, TEAM_ORANGE), TEAM_BLUE, "3v4: not 3v5");
+        let (mut s, _) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_BLUE), (2, TEAM_BLUE), (3, TEAM_ORANGE), (4, TEAM_ORANGE), (5, TEAM_ORANGE)]);
+        assert_eq!(join(&mut s, 2, TEAM_ORANGE), TEAM_ORANGE, "3v3: 3v4 is fine");
+        let (mut s, _) = arena_with(&three_four);
+        s.arena.private = true;
+        assert_eq!(join(&mut s, 3, TEAM_ORANGE), TEAM_ORANGE, "private: as asked");
+    }
+
     /// A party of three the matchmaker put on orange, joining one by one
     /// into an empty public match, stays together; a joiner past a full
     /// team still goes on the other.
@@ -7682,7 +7823,9 @@ mod server_mute_tests {
             p.requested_team = Some(TEAM_ORANGE);
             s.peers.insert(addr, p);
             s.assign_team(addr);
-            s.peers.get_mut(&addr).unwrap().stage = Stage::Joined;
+            let q = s.peers.get_mut(&addr).unwrap();
+            q.stage = Stage::Joined;
+            q.joined_at = Some(Instant::now());
             assert_eq!(s.peers[&addr].team, TEAM_ORANGE, "party member {i}");
         }
         let full: Vec<(u8, u8)> = (0..max_per_team() as u8).map(|i| (i, TEAM_ORANGE)).collect();
@@ -9267,6 +9410,47 @@ mod server_mute_tests {
 
     /// A held disc filled while the holder's pose still comes in stays where
     /// it sat in their hand, wherever the hand has moved.
+    /// A clump of state frames from one player goes on spaced at
+    /// `PACE_FRACTION` of their usual frame gap, in order; a steady one is
+    /// never held.
+    #[test]
+    fn a_clump_of_state_frames_goes_out_spaced() {
+        let (mut s, a) = smooth_arena();
+        s.peers.get_mut(&a[0]).unwrap().t.set_frame_gap_for_test(10_000);
+        let m = |b: u8| vec![DecodedMessage { size_bytes: 1, type_: 0x1234, mailbox: 7, data: vec![b] }];
+        s.pace_mailbox(a[0], m(1));
+        s.pace_mailbox(a[0], m(2));
+        s.pace_mailbox(a[0], m(3));
+        let p = &s.peers[&a[0]];
+        assert_eq!(p.paced.len(), 2, "the first went at once, two wait");
+        let first = p.paced_last.unwrap();
+        assert_eq!(p.paced[0].0 - first, Duration::from_millis(8));
+        assert_eq!(p.paced[1].0 - first, Duration::from_millis(16));
+        assert_eq!(s.next_deadline(first).unwrap(), first + Duration::from_millis(8));
+        s.release_paced(first + Duration::from_millis(9));
+        assert_eq!(s.peers[&a[0]].paced.len(), 1);
+        s.release_paced(first + Duration::from_millis(17));
+        assert!(s.peers[&a[0]].paced.is_empty());
+        // Steady: 4 ms after the last went (over 30% of the gap, under 80%),
+        // nothing waits.
+        s.peers.get_mut(&a[0]).unwrap().paced_last = Some(Instant::now() - Duration::from_millis(4));
+        s.pace_mailbox(a[0], m(4));
+        assert!(s.peers[&a[0]].paced.is_empty());
+    }
+
+    /// Frames held past `PACE_MAX` all go at once, in order.
+    #[test]
+    fn paced_frames_far_behind_go_at_once() {
+        let (mut s, a) = smooth_arena();
+        s.peers.get_mut(&a[0]).unwrap().t.set_frame_gap_for_test(10_000);
+        let m = |b: u8| vec![DecodedMessage { size_bytes: 1, type_: 0x1234, mailbox: 7, data: vec![b] }];
+        for b in 0..14 {
+            s.pace_mailbox(a[0], m(b));
+        }
+        assert!(s.peers[&a[0]].paced.len() <= 13);
+        assert!(s.peers[&a[0]].paced.back().is_none_or(|(t, _)| *t - Instant::now() <= PACE_MAX));
+    }
+
     /// A player whose game sends the same pose again (its own frame
     /// stalled) is counted, apart from the header (the stamp moves on).
     #[test]

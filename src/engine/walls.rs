@@ -20,6 +20,9 @@ type Tri = [[f32; 3]; 3];
 pub struct Walls {
     tris: Vec<Tri>,
     grid: HashMap<(i32, i32, i32), Vec<u32>>,
+    /// The corners of the box around every triangle.
+    lo: [f32; 3],
+    hi: [f32; 3],
 }
 
 /// `level`'s walls, if it is a Combat map, the social lobby or the arena
@@ -95,7 +98,20 @@ impl Walls {
                 }
             }
         }
-        Self { tris, grid }
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for v in tris.iter().flatten() {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v[k]);
+                hi[k] = hi[k].max(v[k]);
+            }
+        }
+        Self { tris, grid, lo, hi }
+    }
+
+    /// `p` is inside the box around the level's surfaces: anything beyond it
+    /// has left the level through a gap in its collision.
+    pub fn contains(&self, p: [f32; 3]) -> bool {
+        (0..3).all(|k| p[k] >= self.lo[k] && p[k] <= self.hi[k])
     }
 
     pub fn triangles(&self) -> usize {
@@ -230,7 +246,7 @@ mod tests {
     #[test]
     fn a_triangle_between_blocks_and_one_behind_does_not() {
         let tri = [[0.0, -1.0, -1.0], [0.0, 1.0, -1.0], [0.0, 0.0, 2.0]];
-        let mut w = Walls { tris: vec![tri], grid: HashMap::new() };
+        let mut w = Walls { tris: vec![tri], grid: HashMap::new(), lo: [f32::MIN; 3], hi: [f32::MAX; 3] };
         w.grid.insert((0, 0, 0), vec![0]);
         w.grid.insert((-1, 0, 0), vec![0]);
         w.grid.insert((-1, -1, -1), vec![0]);

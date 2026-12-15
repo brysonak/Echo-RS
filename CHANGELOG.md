@@ -3,6 +3,30 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.6.7 (2026-12-15)
+
+### Fixed
+- Public arena matches no longer end up lopsided (a 5v3): a player joining
+  on their own who would put their team 2 ahead plays on the other team.
+  A party arriving together (joining the same team within 15 s) still stays
+  together. Private matches and Combat keep the team each player asks for.
+- Social lobby discs and toys the server flies after their thrower lets go
+  or leaves no longer sail off through the gaps in the lobby's collision
+  (windows, open doorways) for ever: one that leaves the lobby goes back
+  where it started.
+- Lobby discs and toys nobody has touched for 5 minutes go back where they
+  started, as native's do.
+- A public arena match sends everyone back to the lobby a second sooner
+  (42 s after the end, not 43 s).
+- A player whose updates arrive in clumps (a lagging Wi-Fi link) no longer
+  freezes and jumps for everyone. Each player's state frames are handled
+  and passed on in order. A frame that comes in a clump (within 30% of
+  that player's usual frame gap after the one before) waits, and the clump
+  goes out spaced 80% of the gap apart, as it was sent, instead of all at
+  once. Players whose frames come steadily are never held. Frames held over
+  100 ms go at once. The link line shows `paced`
+  (frames that waited) and `paced_avg_ms`.
+
 ## 0.6.6 (2026-12-14)
 
 ### Fixed
