@@ -94,7 +94,8 @@ struct Args {
     no_veilnet: bool,
 
     /// Checks on what clients claim (damage, fire rate, hit positions, speed,
-    /// disc throw speed):
+    /// disc throw speed, and the arena's: grab, stun and arm reach, a disc
+    /// steered in flight; those only ever log):
     /// `log` warns per flag; `enforce` also caps impossible damage and drops
     /// shots over the rate and hits far from their victim; `off`.
     #[arg(long, env = "ERS_CHEAT_CHECKS", default_value = "log", value_parser = engine::checks::parse_mode)]

@@ -394,7 +394,11 @@ struct Peer {
     join_complete: bool,
     rep_ready: bool,
     rep_sent: bool,
-    rep_acked: bool,
+    /// Full sets of replicated vars sent and not confirmed yet, as (stream,
+    /// sequence). Confirming any copy of a stream's set clears the stream.
+    rep_waiting: Vec<(u32, u32)>,
+    /// The frame they last went out.
+    rep_full_at: u64,
     rep_seq: u64,
     ping_token: u64,
     ping_dirty: bool,
@@ -622,7 +626,8 @@ impl Peer {
             join_complete: false,
             rep_ready: false,
             rep_sent: false,
-            rep_acked: false,
+            rep_waiting: Vec::new(),
+            rep_full_at: 0,
             rep_seq: 0,
             ping_token: 0,
             stats: Stats::default(),
@@ -1930,6 +1935,8 @@ pub struct Session {
     heat_sent: Vec<(u64, u64)>,
     /// Arena match vars: each one's last value and the frame it changed.
     arena_changed: HashMap<u64, (u64, u64)>,
+    /// The arena's cheat checks (logged only).
+    arena_checks: super::arena_checks::ArenaChecks,
     /// Games VeilNet showed have EchoCombat.
     ec_clients: HashSet<SocketAddr>,
     /// Games given the stock gear tables (no EchoCombat seen yet): they get
@@ -2350,6 +2357,7 @@ impl Session {
             combat_sent: HashMap::new(),
             heat_sent: Vec::new(),
             arena_changed: HashMap::new(),
+            arena_checks: Default::default(),
             ec_clients: HashSet::new(),
             stock_balance: HashSet::new(),
             balance_wait: HashMap::new(),
@@ -2974,7 +2982,16 @@ impl Session {
                         debug!(%from, slot = ?p.slot, n = p.acks_logged, body = %hex_str(d), "replicated ack");
                     }
                     p.acks_logged += 1;
-                    p.rep_acked = true;
+                    // `[level u64][stream][1][8][sequence]`: the client
+                    // confirms every update by its number, small ones too, so
+                    // only a full set's own number says that set arrived.
+                    if let Some(b) = d.get(8..24) {
+                        let word = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+                        let got = (word(0), word(12));
+                        if p.rep_waiting.contains(&got) {
+                            p.rep_waiting.retain(|w| w.0 != got.0);
+                        }
+                    }
                 }
             }
             ENCODING_FAIL => debug!(%from, "client reported a decode failure"),
@@ -3216,6 +3233,9 @@ impl Session {
             } else {
                 p.tape_body = Some(d.to_vec());
             }
+            if ty == PHYSICS {
+                self.check_body(from, d);
+            }
         }
         if ty == PLAYER_STATE || ty == PHYSICS {
             if d.len() >= 4 {
@@ -3279,6 +3299,11 @@ impl Session {
                     // holder's, after the server took it back) is not
                     // forwarded: with the server's count it would pull
                     // everyone off the server's disc.
+                    if self.arena.frozen.is_some() || self.arena.server_disc {
+                        self.arena_checks.server_disc();
+                    } else if holder {
+                        self.check_disc(from, d);
+                    }
                     if holder && self.arena.frozen.is_none() && !self.arena.server_disc {
                         self.arena.disc_heard = Instant::now();
                         let mut f = d.to_vec();
@@ -4606,6 +4631,41 @@ impl Session {
         self.arena_level && self.arena.flags.iter().any(|&(h, v)| h == VAR_HOLD && v == 1)
     }
 
+    /// An arena check's flag: counted and logged, with who it is.
+    fn log_check(&mut self, from: SocketAddr, flag: super::checks::Flag, why: &str) {
+        let Some(p) = self.peers.get(&from) else { return };
+        let who = format!("{} (slot {:?}, ping {:?} ms): {why}", peer_name(p), p.slot, p.t.ping_us().map(|u| (u + 500) / 1000));
+        self.gear.flag_arena(from, flag, &who);
+    }
+
+    fn check_body(&mut self, from: SocketAddr, d: &[u8]) {
+        if super::checks::mode() == super::checks::Mode::Off {
+            return;
+        }
+        let Some(b) = super::replay::decode_body(d) else { return };
+        let pushed = self.peers.get(&from).is_some_and(|p| p.pushed_until.is_some_and(|t| Instant::now() < t));
+        if let Some((flag, why)) = self.arena_checks.body(from, b.pos, b.vel, pushed, Instant::now()) {
+            self.log_check(from, flag, &why);
+        }
+    }
+
+    /// A disc state from the player who has it, in play.
+    fn check_disc(&mut self, from: SocketAddr, d: &[u8]) {
+        if super::checks::mode() == super::checks::Mode::Off || d.len() != 64 || self.arena.phase != Phase::Playing {
+            return;
+        }
+        let Some(b) = super::replay::decode_body(d) else { return };
+        let hands = self.peers.get(&from).and_then(|p| {
+            let body = super::replay::decode_body(p.tape_body.as_ref()?)?.pos;
+            let (l, r) = hand_positions(p.tape_body.as_ref(), p.tape_pose.as_ref())?;
+            Some([l, r].map(|h| (h, (0..3).map(|i| (h[i] - body[i]).powi(2)).sum::<f32>().sqrt())))
+        });
+        let stamp = u32::from_le_bytes([d[8], d[9], d[10], d[11]]);
+        if let Some((flag, why)) = self.arena_checks.disc(from, d[25] & 0xf, stamp, b.pos, b.vel, hands, Instant::now()) {
+            self.log_check(from, flag, &why);
+        }
+    }
+
     fn on_stun(&mut self, from: SocketAddr, d: &[u8]) {
         if !self.arena_level || self.arena.phase != Phase::Playing {
             return;
@@ -4615,6 +4675,17 @@ impl Session {
             return;
         }
         p.last_stun = Some(Instant::now());
+        let hands = hand_positions(p.tape_body.as_ref(), p.tape_pose.as_ref());
+        // `[victim slot u16][gen u16][attacker slot u16]..`
+        if super::checks::mode() != super::checks::Mode::Off
+            && d.len() >= 8
+            && let Some((l, r)) = hands
+            && let Some(victim) = self.slot_addr.get(usize::from(u16_at(d, 0))).copied().flatten()
+            && let Some((flag, why)) = self.arena_checks.stun(victim, [l, r], Instant::now())
+        {
+            self.log_check(from, flag, &why);
+        }
+        let Some(p) = self.peers.get_mut(&from) else { return };
         p.stats.add(Stat::Stuns, 1);
         debug!(%from, slot = ?p.slot, stuns = p.stats.get(Stat::Stuns), len = d.len(), body = %hex_str(d), "stun");
         self.arena.announce_stun();
@@ -4634,6 +4705,7 @@ impl Session {
             self.send_gear(addr, o);
         }
         self.props.forget(addr);
+        self.arena_checks.forget(addr);
         // Saved again on the way out even when already saved: the backend may
         // have written its own older copy of the profile since.
         if p.loadout_save_at.is_some() || p.loadout_changed {
@@ -4965,7 +5037,7 @@ impl Session {
             p.joined_at = Some(now);
             p.rep_ready = false;
             p.rep_sent = false;
-            p.rep_acked = false;
+            p.rep_waiting.clear();
             p.fight_sent = None;
             p.holds_sent = None;
             p.on_payload = false;
@@ -7132,11 +7204,31 @@ impl Session {
                 continue;
             }
             let slot = p.slot.unwrap_or(0) as u64;
-            let full = !p.rep_sent || (!arena && !p.rep_acked && server_frame % (frame_hz() / 2) == 0);
+            // The full set goes out unreliably: again every half second until
+            // the client confirms it. A client without it stays on the loading
+            // screen for good (2026-12-15: a 0.7.0 host with 15-26% packet
+            // loss; arena sent it once).
+            let first = !p.rep_sent;
+            if first {
+                p.rep_waiting.clear();
+            }
+            let full = first || (!p.rep_waiting.is_empty() && server_frame.saturating_sub(p.rep_full_at) >= frame_hz() / 2);
             if full {
+                p.rep_full_at = server_frame;
                 for (stream, b) in fulls.iter().enumerate() {
+                    let id = stream as u32;
+                    if !first && !p.rep_waiting.iter().any(|w| w.0 == id) {
+                        continue; // this one arrived
+                    }
                     let mut body = b.clone();
                     stamp(&mut body, server_frame);
+                    if body.len() >= 20 {
+                        // A client that never confirms: keep the latest few.
+                        if p.rep_waiting.len() >= 32 {
+                            p.rep_waiting.remove(0);
+                        }
+                        p.rep_waiting.push((id, u32::from_le_bytes([body[16], body[17], body[18], body[19]])));
+                    }
                     p.t.queue_mailbox(REPLICATED_VARS, key_replicated(stream, frame, slot), &body);
                 }
                 p.rep_sent = true;
@@ -8836,6 +8928,54 @@ mod server_mute_tests {
         assert_eq!(s.arena.tick, 3 * hz, "the rules clock stood still");
     }
 
+    /// The arena's cheat checks see the live messages: a stun and a grab
+    /// from across the arena are flagged, close ones aren't, nothing is
+    /// dropped, and no name goes into the replay's (posted) summary.
+    #[test]
+    fn arena_cheat_checks_flag_and_change_nothing() {
+        use super::super::checks::Flag;
+        let place = |slot: u16, object: [u8; 4], z: i32, stamp: u32| {
+            let mut d = [0u8; 64];
+            d[0..2].copy_from_slice(&slot.to_le_bytes());
+            d[4..8].copy_from_slice(&object);
+            d[8..12].copy_from_slice(&stamp.to_le_bytes());
+            msg::write_disc_transform(&mut d, 0, 0, z);
+            msg::write_disc_velocity(&mut d, [0.0; 3]);
+            d
+        };
+        let setup = |victim_z: i32| {
+            let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+            s.arena.phase = Phase::Playing;
+            s.arena.server_disc = false;
+            for (slot, z) in [(0u16, 0), (1, victim_z)] {
+                let from = a[usize::from(slot)];
+                s.on_mailbox(from, PHYSICS, 1, &place(slot, super::super::gear::BODY_OBJECT, z, 1));
+                let mut pose = [0u8; 64];
+                pose[0..2].copy_from_slice(&slot.to_le_bytes());
+                s.on_mailbox(from, PLAYER_STATE, 1, &pose);
+            }
+            (s, a)
+        };
+        // A pose of zeros has both hands 3.5 m from the head, at -2 -2 -2.
+        for (z, flagged) in [(-2_000, 0), (25_000, 1)] {
+            let (mut s, a) = setup(z);
+            let mut stun = [0u8; 16];
+            stun[0] = 1; // the victim's slot; the attacker's is 0
+            s.on_stun(a[0], &stun);
+            assert_eq!(s.gear.check_count(a[0], Flag::StunReach), flagged, "victim at {z} mm");
+            assert_eq!(s.peers[&a[0]].stats.get(Stat::Stuns), 1, "the stun counts either way");
+            assert!(s.gear.take_flagged().is_empty(), "on trial: not for the posted summary");
+        }
+        let (mut s, a) = setup(0);
+        let disc = msg::DISC_OBJECT_ID.to_le_bytes();
+        s.on_mailbox(a[1], PHYSICS, 2, &place(1, disc, 30_000, 1));
+        let mut held = place(0, disc, 0, 1);
+        held[25] = 2;
+        s.arena.granted = 0; // the server granted slot 0's grab
+        s.on_mailbox(a[0], PHYSICS, 2, &held);
+        assert_eq!(s.gear.check_count(a[0], Flag::DiscPull), 1, "grabbed from 30 m");
+    }
+
     /// Arena vars: a var that stays the same goes out only in the once a
     /// second refresh; one that changes goes out with each frame for
     /// `VAR_REPEAT`, then stops.
@@ -8862,6 +9002,46 @@ mod server_mute_tests {
         assert_eq!(sent(&mut s, f), Some(Some(2)), "changed: sent at once");
         assert_eq!(sent(&mut s, f + 1), Some(Some(2)), "and again");
         assert_eq!(sent(&mut s, f + 2 + repeat), Some(None), "then not");
+    }
+
+    /// The full set of vars lost on the way: sent again until the client
+    /// confirms that set by its number. Confirming a small update is not it.
+    #[test]
+    fn a_lost_full_set_goes_out_again_until_confirmed() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE)]);
+        let a = a[0];
+        s.peers.get_mut(&a).unwrap().rep_ready = true;
+        let hz = frame_hz();
+        // The (stream, sequence) of each message out this frame, and its size.
+        let out = |s: &mut Session, frame: u64| -> Vec<(u32, u32, usize)> {
+            s.peers.get_mut(&a).unwrap().t.queued_mailbox.clear();
+            s.frame = frame;
+            s.wire_frame = frame;
+            s.replicate();
+            let w = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+            s.peers[&a].t.queued_mailbox.iter().filter(|m| m.0 == REPLICATED_VARS).map(|m| (w(&m.2, 8), w(&m.2, 16), m.2.len())).collect()
+        };
+        let confirm = |s: &mut Session, (stream, seq, _): (u32, u32, usize)| {
+            let mut d = [0u8; 24];
+            for (o, v) in [(8, stream), (12, 1), (16, 8), (20, seq)] {
+                d[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            s.on_message(a, DecodedMessage { size_bytes: 24, type_: REPLICATED_ACK, mailbox: 1, data: d.to_vec() }, false);
+        };
+        let first = out(&mut s, 1);
+        assert_eq!(first.len(), 2, "both streams' full sets");
+        let small = out(&mut s, 2);
+        assert!(small[0].2 < first[0].2);
+        confirm(&mut s, small[0]);
+        let again = out(&mut s, 1 + hz / 2);
+        assert_eq!(again.iter().map(|m| (m.0, m.2)).collect::<Vec<_>>(), first.iter().map(|m| (m.0, m.2)).collect::<Vec<_>>(), "a small update's confirmation is not the set's");
+        // One stream arrives (its first copy, confirmed late): only the other goes again.
+        confirm(&mut s, first[0]);
+        let left = out(&mut s, 1 + hz);
+        assert_eq!(left.iter().map(|m| m.0).collect::<Vec<_>>(), [1]);
+        confirm(&mut s, left[0]);
+        assert!(out(&mut s, 1 + 3 * hz / 2).iter().all(|m| m.2 < first[0].2), "all arrived: no more full sets");
+        assert!(s.peers[&a].rep_waiting.is_empty());
     }
 
     #[test]

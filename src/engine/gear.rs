@@ -1803,6 +1803,16 @@ impl Gear {
         }
     }
 
+    /// An arena check's flag (`arena_checks`).
+    pub fn flag_arena(&mut self, who: SocketAddr, flag: super::checks::Flag, detail: &str) {
+        self.checks.flag(who, flag, detail);
+    }
+
+    #[cfg(test)]
+    pub fn check_count(&self, who: SocketAddr, flag: super::checks::Flag) -> u32 {
+        self.checks.count(who, flag)
+    }
+
     pub fn flag_throw(&mut self, who: SocketAddr, speed: f32) {
         self.checks.flag(who, super::checks::Flag::ThrowSpeed, &format!("a disc thrown at {speed:.2} m/s (the game's most is 18.95)"));
     }

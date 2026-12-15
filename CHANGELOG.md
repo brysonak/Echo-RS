@@ -3,6 +3,24 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.7.1 (2026-12-15)
+
+### Added
+- Arena cheat checks, under the existing cheat checks setting. The server
+  logs a warning, with the player's name and ping, for a disc grabbed from
+  over 2.5 m away, a grab with a hand over 1.6 m from the head, a stun from
+  over 4 m, a disc that steers or speeds up by itself in flight, and 8 s
+  over 20 m/s. The limits are past what native public matches show. They
+  only log, in every mode, and are kept out of the posted match replays
+  until live matches show they flag nobody honest.
+
+### Fixed
+- Joining an arena match over a lossy connection no longer hangs on the
+  loading screen. The full set of match vars was sent once; if that packet
+  was lost, the game waited for it forever. It now goes out again every half
+  second until the game confirms it. The lobby and Combat already sent it
+  again, but could stop before it had arrived.
+
 ## 0.7.0 (2026-12-15)
 
 ### Fixed

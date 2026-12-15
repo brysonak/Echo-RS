@@ -8,6 +8,7 @@
 //! it wakes at 100 Hz for retransmits and at 20 Hz for the server frame.
 
 pub mod announcer;
+pub mod arena_checks;
 pub mod awards;
 pub mod balance;
 pub mod checks;

@@ -66,12 +66,30 @@ pub enum Flag {
     ThroughWall,
     Speed,
     ThrowSpeed,
+    // The arena's (`arena_checks`).
+    DiscPull,
+    ArmLength,
+    StunReach,
+    DiscSteered,
+    KeptSpeed,
 }
 
 impl Flag {
-    const ALL: [Flag; 6] = [Flag::Damage, Flag::FireRate, Flag::FarFromVictim, Flag::ThroughWall, Flag::Speed, Flag::ThrowSpeed];
+    const ALL: [Flag; 11] = [
+        Flag::Damage,
+        Flag::FireRate,
+        Flag::FarFromVictim,
+        Flag::ThroughWall,
+        Flag::Speed,
+        Flag::ThrowSpeed,
+        Flag::DiscPull,
+        Flag::ArmLength,
+        Flag::StunReach,
+        Flag::DiscSteered,
+        Flag::KeptSpeed,
+    ];
     #[cfg(test)]
-    pub const ALL_FOR_TESTS: [Flag; 6] = Self::ALL;
+    pub const ALL_FOR_TESTS: [Flag; 11] = Self::ALL;
 
     pub fn name(self) -> &'static str {
         match self {
@@ -81,7 +99,19 @@ impl Flag {
             Flag::ThroughWall => "hit through a wall",
             Flag::Speed => "speed",
             Flag::ThrowSpeed => "disc throw speed",
+            Flag::DiscPull => "disc grabbed from afar",
+            Flag::ArmLength => "arm length",
+            Flag::StunReach => "stun from afar",
+            Flag::DiscSteered => "disc steered in flight",
+            Flag::KeptSpeed => "kept speed",
         }
+    }
+
+    /// New checks go to the server's log only, not into the match replay's
+    /// summary: the replay bot posts that with the player's name, and these
+    /// have yet to show in live matches that they flag nobody honest.
+    fn on_trial(self) -> bool {
+        matches!(self, Flag::DiscPull | Flag::ArmLength | Flag::StunReach | Flag::DiscSteered | Flag::KeptSpeed)
     }
 }
 
@@ -142,7 +172,7 @@ impl Checks {
         if mode() == Mode::Off {
             return;
         }
-        if self.flagged.len() < FLAGGED_MAX {
+        if self.flagged.len() < FLAGGED_MAX && !f.on_trial() {
             self.flagged.push((who, f, detail.to_string()));
         }
         let n = self.counts.entry((who, f)).or_default();
