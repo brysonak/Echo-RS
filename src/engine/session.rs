@@ -7632,9 +7632,17 @@ impl Session {
         if d.len() < 6 {
             return;
         }
-        let want = u8::try_from(u16_at(d, 4)).unwrap_or(u8::MAX);
+        let mut want = u8::try_from(u16_at(d, 4)).unwrap_or(u8::MAX);
         let Some(p) = self.peers.get(&from) else { return };
         let (Some(slot), old) = (p.slot, p.team) else { return };
+        // A spectator's switch asks for one team; that one full (blue at 5
+        // with orange at 4), they go on the other instead of staying out.
+        if matches!(old, TEAM_SPECTATOR | TEAM_MODERATOR) && matches!(want, TEAM_BLUE | TEAM_ORANGE) && !self.team_ok(from, want) {
+            let other = if want == TEAM_BLUE { TEAM_ORANGE } else { TEAM_BLUE };
+            if self.team_ok(from, other) {
+                want = other;
+            }
+        }
         let ok = match want {
             TEAM_BLUE | TEAM_ORANGE => self.team_ok(from, want),
             TEAM_SPECTATOR | TEAM_MODERATOR => true,
@@ -7881,6 +7889,12 @@ mod server_mute_tests {
         s.arena.private = true;
         s.on_assign_team(a[2], &ask(u16::from(TEAM_BLUE)));
         assert_eq!(s.peers[&a[2]].team, TEAM_BLUE);
+        // A spectator asking for a full team goes on the one with room.
+        let full: Vec<(u8, u8)> = (0..max_per_team() as u8).map(|i| (i, TEAM_BLUE)).chain([(9, TEAM_ORANGE), (10, TEAM_SPECTATOR)]).collect();
+        let (mut s, a) = arena_with(&full);
+        let watcher = *a.last().unwrap();
+        s.on_assign_team(watcher, &ask(u16::from(TEAM_BLUE)));
+        assert_eq!(s.peers[&watcher].team, TEAM_ORANGE, "blue full: orange");
     }
 
     /// Public arena: a lone joiner who would put their team 2 ahead plays

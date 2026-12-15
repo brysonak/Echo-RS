@@ -3,6 +3,16 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.6.9 (2026-12-15)
+
+The first release since 0.6.6: 0.6.7 and 0.6.8 were never published
+(their release stopped on the launcher's version). Both are below.
+
+### Fixed
+- A spectator pressing team switch while the team their game asks for is
+  full (blue at 5, orange at 4) is put on the other team instead of
+  staying a spectator.
+
 ## 0.6.8 (2026-12-15)
 
 ### Fixed
