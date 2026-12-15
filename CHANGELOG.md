@@ -3,6 +3,14 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.7.0 (2026-12-15)
+
+### Fixed
+- Less traffic to every player in arena matches, which hit players on
+  Wi-Fi (Quest) hardest. The server sent every match var (16 bytes each)
+  with every frame; it now sends a var only for a quarter second after it
+  changes, and all of them once a second, as native sends only what changed.
+
 ## 0.6.9 (2026-12-15)
 
 The first release since 0.6.6: 0.6.7 and 0.6.8 were never published

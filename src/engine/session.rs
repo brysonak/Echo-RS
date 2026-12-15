@@ -107,6 +107,9 @@ struct GodSpectator {
     heard: Instant,
 }
 
+/// How long a changed arena var keeps going out with every frame.
+const VAR_REPEAT: Duration = Duration::from_millis(250);
+
 /// The god voice entrant's team: spectator, unless `/run/echo/god_team`
 /// holds another (read each time it joins, for trying which team a game
 /// gives a voice source: it gave none to spectators, 2026-12-12).
@@ -1925,6 +1928,8 @@ pub struct Session {
     combat_sent: HashMap<u64, u64>,
     /// The gun heat vars last sent (the lobby sends them again on a change).
     heat_sent: Vec<(u64, u64)>,
+    /// Arena match vars: each one's last value and the frame it changed.
+    arena_changed: HashMap<u64, (u64, u64)>,
     /// Games VeilNet showed have EchoCombat.
     ec_clients: HashSet<SocketAddr>,
     /// Games given the stock gear tables (no EchoCombat seen yet): they get
@@ -2344,6 +2349,7 @@ impl Session {
             combat_at: None,
             combat_sent: HashMap::new(),
             heat_sent: Vec::new(),
+            arena_changed: HashMap::new(),
             ec_clients: HashSet::new(),
             stock_balance: HashSet::new(),
             balance_wait: HashMap::new(),
@@ -6970,6 +6976,20 @@ impl Session {
         } else {
             Vec::new()
         };
+        // Arena: what goes out each frame is only the vars that changed in
+        // the last `VAR_REPEAT` (repeated, so one lost packet doesn't lose a
+        // change), and all of them once a second. Sending them all every
+        // frame (16 bytes each, every flag and var the match has set) made
+        // the server's packets ~70% bigger than native's.
+        let repeat = (VAR_REPEAT.as_secs_f32() * frame_hz() as f32) as u64;
+        for &(h, v) in &tracked {
+            if self.arena_changed.get(&h).map(|e| e.0) != Some(v) {
+                self.arena_changed.insert(h, (v, server_frame));
+            }
+        }
+        let every = server_frame % frame_hz() == 0;
+        let tracked_now: Vec<(u64, u64)> =
+            tracked.iter().copied().filter(|(h, _)| every || self.arena_changed.get(h).is_some_and(|e| server_frame.saturating_sub(e.1) <= repeat)).collect();
         let tracked1: Vec<(u64, u64)> = if arena && server_frame <= a.s1_until {
             a.vars1.iter().map(|&(h, v)| (h, v.resolve(var_raw(&base[1], h).unwrap_or(0)))).collect()
         } else {
@@ -7125,8 +7145,9 @@ impl Session {
                 p.fight_sent = None;
                 p.holds_sent = None;
             } else if arena {
-                // Every frame: the clock/countdown plus all tracked vars (tiny).
-                let mut body = delta(&base[0], &tracked);
+                // Every frame: the vars that changed lately (the clock), and
+                // once a second all of them.
+                let mut body = delta(&base[0], &tracked_now);
                 stamp(&mut body, server_frame);
                 p.t.queue_mailbox(REPLICATED_VARS, key_replicated(0, frame, slot), &body);
                 if !tracked1.is_empty() && base.len() > 1 {
@@ -8813,6 +8834,34 @@ mod server_mute_tests {
         s.toggle_pause(TEAM_BLUE);
         assert_eq!(stats_sent(&mut s, hz), 1, "and after the unpause, during the resume count");
         assert_eq!(s.arena.tick, 3 * hz, "the rules clock stood still");
+    }
+
+    /// Arena vars: a var that stays the same goes out only in the once a
+    /// second refresh; one that changes goes out with each frame for
+    /// `VAR_REPEAT`, then stops.
+    #[test]
+    fn arena_vars_go_out_when_they_change() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        let a = a[0];
+        s.peers.get_mut(&a).unwrap().rep_ready = true;
+        let hz = frame_hz();
+        let sent = |s: &mut Session, frame: u64| -> Option<Option<u64>> {
+            s.peers.get_mut(&a).unwrap().t.queued_mailbox.clear();
+            s.frame = frame;
+            s.wire_frame = frame;
+            s.replicate();
+            s.peers[&a].t.queued_mailbox.iter().filter(|m| m.0 == REPLICATED_VARS).map(|m| var_raw(&m.2, VAR_BLUE_SCORE).map(|v| v & 0xffff_ffff)).next()
+        };
+        sent(&mut s, hz + 1); // the first: the full set
+        let repeat = (VAR_REPEAT.as_secs_f32() * hz as f32) as u64;
+        assert_eq!(sent(&mut s, hz + 2), Some(Some(0)), "just seen: repeated");
+        assert_eq!(sent(&mut s, hz + 3 + repeat), Some(None), "unchanged: left out");
+        assert!(sent(&mut s, 2 * hz).is_some_and(|v| v.is_some()), "the once a second refresh");
+        s.arena.blue = 2;
+        let f = 2 * hz + 5;
+        assert_eq!(sent(&mut s, f), Some(Some(2)), "changed: sent at once");
+        assert_eq!(sent(&mut s, f + 1), Some(Some(2)), "and again");
+        assert_eq!(sent(&mut s, f + 2 + repeat), Some(None), "then not");
     }
 
     #[test]
