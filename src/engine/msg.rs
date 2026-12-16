@@ -1,3 +1,5 @@
+// Contains code modified from nevr-server-rs (Apache-2.0). See NOTICE.
+
 //! Message type ids (MatSym hashes of the C++ type names), replicated-variable
 //! and event symbols, and the captured payloads the client needs verbatim.
 

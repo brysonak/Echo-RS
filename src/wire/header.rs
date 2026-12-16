@@ -1,3 +1,5 @@
+// Contains code modified from nevr-server-rs (Apache-2.0). See NOTICE.
+
 //! The 64-bit header at the front of every decrypted transport packet.
 //!
 //! | bits  | field                                   |

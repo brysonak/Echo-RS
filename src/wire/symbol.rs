@@ -1,3 +1,5 @@
+// Contains code modified from nevr-server-rs (Apache-2.0). See NOTICE.
+
 //! The game's two name hashes.
 //!
 //! * [`symbol`]: a CRC-64 style hash (MSB first, lower-cased input), used for

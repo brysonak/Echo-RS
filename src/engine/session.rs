@@ -1,3 +1,5 @@
+// Contains code modified from nevr-server-rs (Apache-2.0). See NOTICE.
+
 //! One lobby/match: entrants, the join sequence, message relay, replicated
 //! game state, real per-peer ping, disc ownership and the arena rules.
 //!

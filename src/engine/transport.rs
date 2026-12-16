@@ -1,3 +1,5 @@
+// Contains code modified from nevr-server-rs (Apache-2.0). See NOTICE.
+
 //! Per-peer UDP transport: packet crypto, the reliable and mailbox channels,
 //! acknowledgement, retransmission and fragmentation.
 //!

@@ -1,0 +1,12 @@
+Echo-RS
+Copyright (c) 2026 he_is_the_cat
+Licensed under the MIT License (see LICENSE), except as noted below.
+
+This software includes modified code and data from nevr-server-rs
+(https://github.com/EchoTools/nevr-server-rs),
+Copyright 2026 EchoTools, licensed under the
+Apache License 2.0 (see LICENSE-APACHE):
+
+- src/wire
+- parts of src/engine/msg.rs, session.rs, stats.rs and transport.rs
+- some of the .hex files in src/engine/data (unmodified)

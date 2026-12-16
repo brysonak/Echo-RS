@@ -1,3 +1,5 @@
+// Contains code modified from nevr-server-rs (Apache-2.0). See NOTICE.
+
 //! The message codec inside a transport frame.
 //!
 //! A frame body is either *raw* (until compression is switched on) or

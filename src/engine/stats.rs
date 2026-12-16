@@ -1,3 +1,5 @@
+// Contains code modified from nevr-server-rs (Apache-2.0). See NOTICE.
+
 //! Arena match stats: per-player running totals and the disc tracker that
 //! credits them.
 //!

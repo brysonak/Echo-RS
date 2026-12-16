@@ -4,13 +4,16 @@
     python tools/package_release.py linux <server> <launcher> <out.zip>
 
 Each zip holds only the two binaries, under `echo-rust-server/`, marked
-executable (Linux keeps the mode from the zip). Never settings, accounts or
+executable (Linux keeps the mode from the zip), and the licence files. Never settings, accounts or
 logs: `launcher-setup.json`, `server-data/` and `balance-settings.json` hold
 passwords and keys.
 """
 
 import sys
 import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def main() -> None:
@@ -25,6 +28,8 @@ def main() -> None:
             info.external_attr = 0o100755 << 16
             with open(src, "rb") as f:
                 z.writestr(info, f.read())
+        for name in ("LICENSE", "LICENSE-APACHE", "NOTICE"):
+            z.write(ROOT / name, f"echo-rust-server/{name}")
     with zipfile.ZipFile(out) as z:
         for i in z.infolist():
             print(f"{out}: {i.filename} ({i.file_size} bytes)")

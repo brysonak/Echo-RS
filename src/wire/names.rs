@@ -1,3 +1,5 @@
+// Contains code modified from nevr-server-rs (Apache-2.0). See NOTICE.
+
 //! Names of the game's network message types, for logs and capture tools.
 //! Each id is [`mat_sym`] of the C++ type name.
 

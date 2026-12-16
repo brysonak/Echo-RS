@@ -265,4 +265,4 @@ The recorder needs no libpcap: loopback traffic never reaches a capture driver o
 
 ## License
 
-MIT.
+MIT, except for parts from nevr-server-rs (Apache-2.0). See [NOTICE](NOTICE).

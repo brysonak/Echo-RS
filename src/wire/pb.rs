@@ -1,3 +1,5 @@
+// Contains code modified from nevr-server-rs (Apache-2.0). See NOTICE.
+
 //! The protobuf messages of the game-server fleet socket (package
 //! `rtapi.v1`): what a game server and its backend (our lobby, or nakama
 //! through the upstream bridge) send each other.

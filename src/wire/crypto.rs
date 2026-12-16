@@ -1,3 +1,5 @@
+// Contains code modified from nevr-server-rs (Apache-2.0). See NOTICE.
+
 //! Packet crypto of the game's UDP transport.
 //!
 //! A datagram is `[HMAC-SHA512 prefix][sequence u64 LE][payload]`. The MAC
