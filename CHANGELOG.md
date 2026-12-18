@@ -3,6 +3,27 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.7.3 (2026-12-18)
+
+### Fixed
+- 8v8: joining a match that already has 11 or more people in it no longer
+  crashes the joiner's game as it leaves the loading screen. The game starts
+  the scripts of every player it knows of in its first frame in the arena,
+  and with 12 or more known that overflowed a fixed queue in the game
+  ("CDeferredMethodQueue buffer has exceeded max number of calls (960)").
+  Players already in the match were fine, so a full match kept losing
+  whoever joined, about 15 seconds after they appeared. The server now tells
+  a joining game of at most nine others (a full 5v5, as native) and
+  introduces the rest one at a time, starting half a second after it is in
+  the match, the way the game already takes players who join later. The same
+  holds when a match fills up with everyone loading at once. For a second or
+  two after spawning in a match of more than ten, the last few players (those
+  watching first) are not there yet. The social lobby is unchanged.
+
+### Logging
+- "full match: the rest of the players are introduced once the game is in",
+  with how many a joiner was told of and how many come later.
+
 ## 0.7.2 (2026-12-15)
 
 ### Fixed
