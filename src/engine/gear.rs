@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use crate::wire::symbol::mat_sym;
 use serde_json::Value;
-use tracing::debug;
+use tracing::{debug, info};
 
 const fn h(name: &str) -> u64 {
     mat_sym(name)
@@ -450,6 +450,27 @@ const NO_PLAYER: [u8; 8] = [0xff; 8];
 /// A player's damageable id: `PLAYER_ID` with bytes 0..2 xor their slot and
 /// bytes 4..6 xor their generation (a player who rejoined, generation 1, is
 /// `f7 34 d5 09 98 74 11 3f` at slot 5: hits on them carry that).
+/// What reached one player in a match, logged as they leave: shots that
+/// named them, damage that landed, and the hits the server dropped and why
+/// (players nobody could kill, 2026-12-18, left no trace in the log).
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Tally {
+    /// Shots on them, as their shooters' games reported.
+    pub shot_at: u32,
+    pub damage_taken: f32,
+    pub deaths: u32,
+    /// Dropped: PHASE SHIFT's immunity, just respawned, a teammate's or a
+    /// spectator's.
+    pub dropped_immune: u32,
+    pub dropped_spawning: u32,
+    pub dropped_team: u32,
+    /// Their own shots on a player id the server knew no one by.
+    pub shots_on_nobody: u32,
+    pub phase_shifts: u32,
+    pub repair_matrices: u32,
+    pub healed: f32,
+}
+
 fn player_id(slot: u16, generation: u16) -> [u8; 8] {
     let mut id = PLAYER_ID;
     let (s, g) = (slot.to_le_bytes(), generation.to_le_bytes());
@@ -902,6 +923,8 @@ pub struct Gear {
     pings: HashMap<SocketAddr, Duration>,
     /// Each player's team (0 blue, 1 orange, else not playing), kept by the session.
     pub teams: HashMap<SocketAddr, u8>,
+    /// What reached each player while here (the "player left" line).
+    tally: HashMap<SocketAddr, Tally>,
     /// Each player's lobby slot, kept by the session: whose gear stations to
     /// free when a player leaves before any body physics came from them.
     pub slots: HashMap<SocketAddr, u32>,
@@ -1050,6 +1073,7 @@ impl Gear {
             history: HashMap::new(),
             pings: HashMap::new(),
             teams: HashMap::new(),
+            tally: HashMap::new(),
             slots: HashMap::new(),
             gens: HashMap::new(),
             replay_now: None,
@@ -1518,8 +1542,14 @@ impl Gear {
     }
 
     /// A player is gone: what the others must be told (their stations freed).
+    /// What reached `who` while here (see `Tally`), taken: None when nothing did.
+    pub fn take_tally(&mut self, who: SocketAddr) -> Option<Tally> {
+        self.tally.remove(&who)
+    }
+
     pub fn forget(&mut self, who: SocketAddr) -> Vec<Out> {
         self.checks.forget(who);
+        self.tally.remove(&who);
         self.heat.remove(&who);
         self.bubbles.remove(&who);
         let slot = self.slot_of(&who);
@@ -2237,14 +2267,17 @@ impl Gear {
         let slot = self.slot_of(&who);
         let killer = by.map_or(slot, |a| self.slot_of(&a));
         if !self.may_hurt(by, who) {
+            self.tally.entry(who).or_default().dropped_team += 1;
             return Vec::new();
         }
         let blast = matches!(kind, HURT_EXPLOSION | HURT_ORDNANCE);
         if self.immune(&who, if blast { "exp_imm" } else { "dmg_imm" }) {
+            self.tally.entry(who).or_default().dropped_immune += 1;
             return Vec::new();
         }
         let now = self.clock();
         if self.spawning(who, now) {
+            self.tally.entry(who).or_default().dropped_spawning += 1;
             return Vec::new();
         }
         let amount = self.after_overcharge(who, amount, now);
@@ -2260,6 +2293,7 @@ impl Gear {
         life.health = (life.health - off_shield).max(0.0);
         life.core = (life.core - off_core).max(0.0);
         let landed = off_shield + off_core;
+        let died = life.core <= 0.0;
         life.hurt = Some((kind, pos, cause, dir));
         life.lost_at = Some(now);
         life.regen_at = None;
@@ -2275,6 +2309,9 @@ impl Gear {
             v.push(out(To::All, PLAYER_KILLED, &[owner.as_slice(), &cause, &slot.to_le_bytes(), &killer.to_le_bytes()].concat()));
         }
         let life = *life;
+        let t = self.tally.entry(who).or_default();
+        t.damage_taken += landed;
+        t.deaths += u32::from(died);
         if landed > 0.0 {
             self.credits.insert(self.credits.len() - usize::from(life.dead), Credit::Damage { by: by.filter(|a| *a != who), victim: who, amount: landed });
         }
@@ -2483,11 +2520,12 @@ impl Gear {
                 let secs = heal_setting("heal_duration", 12.0).max(0.1);
                 self.matrices.retain(|m| m.who != from);
                 self.matrices.push(Matrix { who: from, until: now + Duration::from_secs_f32(secs), last: now });
-                debug!(%from, secs, "REPAIR MATRIX on");
+                self.tally.entry(from).or_default().repair_matrices += 1;
+                info!(%from, secs, alive = self.alive(from), body_known = self.bodies.contains_key(&from), "REPAIR MATRIX on");
                 vec![out(To::Others, ty, d)]
             }
             HEAL_BUBBLE_ACTIVATE => {
-                debug!(%from, bubble = %d.get(8..16).map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<String>()).unwrap_or_default(), "heal bubble on (not OVERCHARGE or REPAIR MATRIX)");
+                info!(%from, bubble = %d.get(8..16).map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<String>()).unwrap_or_default(), "heal bubble on that is neither OVERCHARGE nor REPAIR MATRIX: nobody is healed by it");
                 vec![out(To::Others, ty, d)]
             }
             PLAYER_RESPAWN if d.len() >= 8 && self.in_match && !self.lives.get(&from).is_some_and(|l| l.dead) => {
@@ -2541,6 +2579,7 @@ impl Gear {
                 if d[4..8] != [0; 4] {
                     let secs = wraith_setting("duration", 10.0).max(0.1) + WRAITH_SLACK;
                     self.phased.insert(from, now + Duration::from_secs_f32(secs));
+                    self.tally.entry(from).or_default().phase_shifts += 1;
                     debug!(%from, "PHASE SHIFT on");
                 } else if self.phased.remove(&from).is_some() {
                     debug!(%from, "PHASE SHIFT off");
@@ -2579,6 +2618,10 @@ impl Gear {
                         && !self.check_hit_position(from, victim, at, u64::from_le_bytes(arr8(d, 0)))
                     {
                         return v;
+                    }
+                    match shot {
+                        Some(v) => self.tally.entry(v).or_default().shot_at += 1,
+                        None => self.tally.entry(from).or_default().shots_on_nobody += 1,
                     }
                     match shot {
                         Some(victim) => {
@@ -2969,6 +3012,7 @@ impl Gear {
         }
         life.core += to_core;
         life.health += to_shield;
+        self.tally.entry(who).or_default().healed += got;
         if keep_hit {
             if life.full() {
                 life.lost_at = None;

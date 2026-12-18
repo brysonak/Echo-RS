@@ -2106,6 +2106,12 @@ pub struct Session {
     close_cap: Option<Instant>,
     /// The backend has heard the session Ended (`tell_ended_once_empty`).
     ended_told: bool,
+    /// Addresses (IP only) of games that left a finished match after it sent
+    /// them back to the lobby: refused if they come back. A spectator's game
+    /// rejoined the same finished match within a second of leaving it, was
+    /// sent back, and rejoined again (VM 2026-12-18: three times in 30 s),
+    /// so the match never closed.
+    sent_back: HashSet<std::net::IpAddr>,
     /// A finished public match's "return to lobby" event, as sent: anyone who
     /// joins after it gets it too, so their game goes to the lobby.
     return_ev: Option<Vec<u8>>,
@@ -2486,6 +2492,7 @@ impl Session {
             close_at: None,
             close_cap: None,
             ended_told: false,
+            sent_back: HashSet::new(),
             return_ev: None,
             had_players: false,
             spectators_since: None,
@@ -3568,6 +3575,14 @@ impl Session {
         // showed "Server is locked". So a public match that sent everyone
         // back lets them in, keeps going until they've loaded, and sends
         // them back to the lobby too (`send_join_sequence`).
+        if self.close_at.is_some() && self.return_ev.is_some() && self.sent_back.contains(&from.ip()) {
+            let mut rej = [0u8; 20];
+            rej[16] = 4;
+            self.reliable_to(from, JOIN_REJECTED, &rej);
+            self.reliable_to(from, DISCONNECT, &[]);
+            info!(%from, "match over: refused a game that was already sent back to the lobby from it");
+            return;
+        }
         if let Some(t) = self.close_at
             && self.return_ev.is_some()
         {
@@ -4873,6 +4888,12 @@ impl Session {
 
     fn drop_peer(&mut self, addr: SocketAddr, code: Option<pb::lobby_entrant_removed_message::Code>) {
         let Some(p) = self.peers.remove(&addr) else { return };
+        if let Some(t) = self.gear.take_tally(addr).filter(|_| self.combat.is_some()) {
+            info!(%addr, slot = p.slot, shot_at = t.shot_at, damage_taken = t.damage_taken.round(), deaths = t.deaths, dropped_immune = t.dropped_immune, dropped_spawning = t.dropped_spawning, dropped_team = t.dropped_team, shots_on_nobody = t.shots_on_nobody, phase_shifts = t.phase_shifts, repair_matrices = t.repair_matrices, healed = t.healed.round(), "combat: what reached this player");
+        }
+        if self.close_at.is_some() && self.return_ev.is_some() {
+            self.sent_back.insert(addr.ip());
+        }
         self.balance_wait.remove(&addr);
         // Their gear stations are freed for everyone still here.
         for o in self.gear.forget(addr) {
@@ -5027,12 +5048,20 @@ impl Session {
         self.ended_told
     }
 
+    /// A finished match (everyone sent back to the lobby): it ends the moment
+    /// it is empty, not after the usual idle wait, so nobody lands in it.
+    pub fn closing(&self) -> bool {
+        self.close_at.is_some()
+    }
+
     /// When a finished match's session ends: `close_at`; but players sent
     /// back to the lobby who are still connected then get `LEAVE_WAIT` more
-    /// to go on their own (an empty session ends anyway, see `idle_limit`).
+    /// to go on their own (an empty one ends at once, see `idle_limit`).
     fn close_due(&self, now: Instant) -> Option<Instant> {
         let t = self.close_at?;
-        let waiting = self.return_ev.is_some() && now >= t && self.peers.values().any(|p| p.stage == Stage::Joined);
+        // Players (party members wait for their leader) get `LEAVE_WAIT`;
+        // spectators already had the event and do not hold it open.
+        let waiting = self.return_ev.is_some() && now >= t && self.peers.values().any(|p| p.stage == Stage::Joined && matches!(p.team, TEAM_BLUE | TEAM_ORANGE));
         Some(if waiting { t + LEAVE_WAIT } else { t })
     }
 
@@ -8698,6 +8727,41 @@ mod server_mute_tests {
         s.on_join_request(addr, &req);
         assert!(s.close_at.is_some_and(|t| t <= Instant::now() + Duration::from_secs(2)), "not past the cap");
         assert!(cap > Instant::now() + LATE_JOIN_GRACE);
+    }
+
+    /// A spectator's game sent back to the lobby rejoined the finished match
+    /// within a second, again and again (VM 2026-12-18): once it has left
+    /// after being sent back it is refused, and spectators left over no
+    /// longer hold the match open the way players get to.
+    #[test]
+    fn a_game_sent_back_from_a_finished_match_is_not_let_back_in() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: 0, level: msg::LEVEL_SOCIAL };
+        let mut s = Session::new(info, 1);
+        let watcher: SocketAddr = "10.0.0.5:23614".parse().unwrap();
+        let mut w = joined_peer(Uuid::new_v4());
+        w.team = TEAM_SPECTATOR;
+        s.peers.insert(watcher, w);
+        s.public_match_over();
+        s.return_ev = Some(vec![7; 4]);
+        let due = s.close_at.expect("closing");
+        assert_eq!(s.close_due(due), Some(due), "a spectator alone does not get the players' wait");
+        s.drop_peer(watcher, None);
+        assert!(s.closing() && s.peers.is_empty() && s.backend_told_ended());
+        let back: SocketAddr = "10.0.0.5:23999".parse().unwrap();
+        let mut p = joined_peer(Uuid::new_v4());
+        p.stage = Stage::Handshake;
+        s.peers.insert(back, p);
+        let mut req = vec![0u8; 41];
+        req[37..41].copy_from_slice(&2u32.to_le_bytes());
+        s.on_join_request(back, &req);
+        assert_eq!(s.peers[&back].stage, Stage::Handshake, "refused, not joined");
+        // Someone new still gets in and is sent back.
+        let fresh: SocketAddr = "10.0.0.6:6794".parse().unwrap();
+        let mut p = joined_peer(Uuid::new_v4());
+        p.stage = Stage::Handshake;
+        s.peers.insert(fresh, p);
+        s.on_join_request(fresh, &req);
+        assert_ne!(s.peers[&fresh].stage, Stage::Handshake, "on its way in");
     }
 
     /// Someone the matchmaker sends after a public match ended is let in,

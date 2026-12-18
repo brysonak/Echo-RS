@@ -3,6 +3,29 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.7.6 (2026-12-18)
+
+### Fixed
+- A finished match closes. A spectator's game sent back to the lobby
+  rejoined the same finished match within a second, was sent back again
+  and came back again, so the match stayed open for up to a minute. A game
+  that leaves a finished match after being sent back is now refused if it
+  tries to rejoin; someone the matchmaker sends there for the first time is
+  still let in and sent to the lobby.
+- A finished match ends the moment it is empty, not 3 seconds later.
+  Spectators left in it no longer hold it open for the 30 s that players
+  (party members leaving after their leader) still get.
+
+### Added
+- Combat logging: when a player leaves a combat match, one line with the
+  shots that landed on them, the damage they took, their deaths, the hits
+  the server dropped and why (PHASE SHIFT, just respawned, a teammate's),
+  their own shots on a player the server couldn't identify, and their
+  PHASE SHIFT and REPAIR MATRIX uses and healing received. Each REPAIR
+  MATRIX use is logged, and so is a heal bubble the server doesn't know.
+- docs/ping.md: how ping is measured, and why the in-game estimate reads
+  10-20 ms above the network ping, as native's did.
+
 ## 0.7.5 (2026-12-18)
 
 ### Added

@@ -535,7 +535,13 @@ async fn veil_pass(socket: &UdpSocket, s: &mut Session, veil: &mut veilnet::Veil
 /// How long an empty session waits before it ends: briefly once someone had
 /// joined, longer for the first player to arrive.
 fn idle_limit(s: &Session) -> Duration {
-    if s.ever_joined { Duration::from_secs(3) } else { Duration::from_secs(90) }
+    if s.closing() {
+        Duration::ZERO
+    } else if s.ever_joined {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(90)
+    }
 }
 
 /// When an empty session is due to end (event drive's wake for it).
@@ -549,7 +555,9 @@ async fn end_if_done(idx: u32, socket: &UdpSocket, session: &mut Option<Session>
     let Some(s) = session.as_mut() else { return };
     if s.peer_count() == 0 && s.last_activity.elapsed() > idle_limit(s) {
         info!(instance = idx, lobby = %s.info.lobby, frames = s.frames_run(), "session empty; ending");
-        outbox.push(session_event(s.info.lobby, pb::lobby_session_event_message::Code::Ended));
+        if !s.backend_told_ended() {
+            outbox.push(session_event(s.info.lobby, pb::lobby_session_event_message::Code::Ended));
+        }
         *session = None;
     } else if s.finished() {
         // A public match is over and everyone went back to the lobby, or
