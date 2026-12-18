@@ -372,6 +372,10 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, ws: Ws, stop: &mut watch
                             Ok(v) => info!(instance = idx, port, lobby = %s.info.lobby, rule = %name, value = v, "game-rule: set by the host"),
                             Err(e) => warn!(instance = idx, port, lobby = %s.info.lobby, rule = %name, "game-rule: {e}"),
                         },
+                        target::GameCmd::Balance(m) => {
+                            let n = s.host_balance(m.clone());
+                            info!(instance = idx, port, lobby = %s.info.lobby, documents = m.len(), players = n, "game-balance: this match's own balance, sent again to its players");
+                        }
                     }
                     s.flush_reliable();
                     send_udp(socket, s).await;

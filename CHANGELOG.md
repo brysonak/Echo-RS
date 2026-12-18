@@ -3,6 +3,24 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.7.5 (2026-12-18)
+
+### Added
+- Per-match balance, for every mode: on the Games page (launcher and VM
+  app) each running match has "Edit for this match", the Balance tab's
+  editor for that match alone. Its changes go on top of the Balance tab's
+  and reach its players as soon as you apply them; "Back to the server's"
+  undoes them. Combat matches and the social lobby can be changed this way
+  as well as arena. On the command line: `game-balance PORT {JSON}` (the
+  JSON as in the balance file; `{}` for the server's own).
+
+### Changed
+- The Games page shows where god voice goes (every match, or which ones)
+  and, on each match, whether it hears it; every button confirms what it
+  sent. A server older than 0.7.4 is named as such instead of every match
+  showing "only arena matches have rules".
+- The status file lists each match's own balance changes.
+
 ## 0.7.4 (2026-12-18)
 
 ### Fixed

@@ -512,7 +512,9 @@ async fn main() -> Result<()> {
     // player's voice, for everyone on the server), `game-rule GAMES RULE
     // VALUE` (one arena rule, as named on its RULES screen, for the games
     // named by port or lobby id, or `all`, while they run) and `god-target
-    // GAMES` (which games hear god voice; `all` for every one).
+    // GAMES` (which games hear god voice; `all` for every one) and
+    // `game-balance GAMES {JSON}` (those games' own balance changes, on top
+    // of the server's).
     let (limits_tx, mut limits_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, usize)>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
@@ -531,6 +533,16 @@ async fn main() -> Result<()> {
             if let (Some("disc-fill"), Some(v @ ("on" | "off"))) = (line.split_whitespace().next(), line.split_whitespace().nth(1)) {
                 engine::session::set_disc_fill(v == "on");
                 tracing::info!(on = v == "on", "held-disc gap filling");
+                continue;
+            }
+            if line.split_whitespace().next() == Some("game-balance") {
+                match engine::target::parse_game_balance(&line) {
+                    Some((to, cmd)) => {
+                        let n = engine::target::send(to.clone(), cmd);
+                        tracing::info!(to = %to, game_servers = n, "game-balance: sent to the running games");
+                    }
+                    None => tracing::warn!("game-balance: expected `game-balance GAMES {{JSON}}`"),
+                }
                 continue;
             }
             if let Some((to, cmd)) = engine::target::parse_game_rule(&line) {

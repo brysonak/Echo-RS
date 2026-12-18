@@ -242,6 +242,27 @@ fn merge(into: &mut Value, from: &Value, path: &str, skipped: &mut Vec<String>) 
     }
 }
 
+/// `body` (a block as clients get it) with one match's own changes on top
+/// (`game-balance`): only a merge, nothing swapped or forced.
+pub fn overlay(body: &[u8], changes: &Map<String, Value>) -> Result<Vec<u8>> {
+    if changes.is_empty() {
+        return Ok(body.to_vec());
+    }
+    let mut docs = decode(body)?;
+    for (key, partial) in changes {
+        let id = doc_id(key);
+        let Some((_, bytes)) = docs.iter_mut().find(|(d, _)| *d == id) else { continue };
+        let mut doc: Value = serde_json::from_slice(bytes).with_context(|| format!("balance document {key}"))?;
+        let mut skipped = Vec::new();
+        merge(&mut doc, partial, key, &mut skipped);
+        if !skipped.is_empty() {
+            warn!(settings = ?skipped, "match balance settings the game does not have; ignored");
+        }
+        *bytes = serde_json::to_vec(&doc)?;
+    }
+    Ok(encode(&docs))
+}
+
 /// `body` with `changes` merged in (documents without changes keep their bytes).
 pub fn apply_to(body: &[u8], changes: &Map<String, Value>) -> Result<Vec<u8>> {
     build(body, Base::default(), changes)

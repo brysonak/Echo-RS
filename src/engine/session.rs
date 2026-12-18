@@ -2080,6 +2080,9 @@ pub struct Session {
     /// The host's rules as this session last took them (`rules-reload`),
     /// and the private match defaults they gave.
     rules_gen: u64,
+    /// This match's own balance changes (`game-balance`), on top of the
+    /// server's: what its players' balance block also gets.
+    own_balance: serde_json::Map<String, serde_json::Value>,
     private_defaults: Rules,
     /// Tests: scoring rules of their own, not the host's.
     #[cfg(test)]
@@ -2468,6 +2471,7 @@ impl Session {
             tape_disc: None,
             voice_seq: [None; MAX_SLOTS],
             rules_gen: super::balance::generation(),
+            own_balance: serde_json::Map::new(),
             private_defaults: super::msg::arena_private_rules(),
             #[cfg(test)]
             scoring_for_test: None,
@@ -2575,6 +2579,8 @@ impl Session {
             "players": players,
             // An arena match's rules (`rules::API_NAMES` -> value): what the
             // launcher's per-match editor starts from (`game-rule`).
+            // This match's own balance changes (`game-balance`).
+            "balance": self.own_balance,
             "rules": (!self.social && self.arena_level && self.combat.is_none()).then(|| {
                 rules::API_NAMES.iter().zip(self.arena.rules.v.iter()).map(|(n, v)| ((*n).to_string(), serde_json::json!(v))).collect::<serde_json::Map<_, _>>()
             }),
@@ -2904,7 +2910,13 @@ impl Session {
         let data = self.info.data();
         match blocks.iter().find(|(l, _)| *l == data) {
             Some((_, body)) => {
-                let body = body.clone();
+                let body = match super::balance::overlay(body, &self.own_balance) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        warn!(error = %e, "this match's own balance not applied; sending the server's");
+                        body.clone()
+                    }
+                };
                 self.reliable_to(to, BALANCE_UPDATE, &body);
                 if stock {
                     debug!(%to, "no EchoCombat seen: stock gear tables");
@@ -7660,6 +7672,18 @@ impl Session {
             }
         }
         Ok(self.arena.rules.v[i])
+    }
+
+    /// The host gives this match its own balance changes (`game-balance`,
+    /// replacing any it had; empty: the server's alone). Everyone in it gets
+    /// the block again at once, as for `rules-reload`. How many were sent it.
+    pub fn host_balance(&mut self, changes: serde_json::Map<String, serde_json::Value>) -> usize {
+        self.own_balance = changes;
+        let send: Vec<SocketAddr> = self.joined().into_iter().filter(|a| !self.balance_wait.contains_key(a)).collect();
+        for &a in &send {
+            self.send_balance(a);
+        }
+        send.len()
     }
 
     /// The host's rules were loaded again (`rules-reload`). Everyone gets

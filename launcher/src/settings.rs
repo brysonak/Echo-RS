@@ -436,8 +436,14 @@ fn dirty(changes: &Map<String, Value>, list: &[Leaf]) -> bool {
 }
 
 pub fn page(ui: &mut egui::Ui, st: &mut State, changes: &mut Map<String, Value>) {
-    card(ui, "Balance settings", |ui| {
-        hint(ui, "What every player's game uses on this server. Changes apply from the next Start; changed values are blue, ↺ puts one back.");
+    editor(ui, st, changes, "Balance settings", "What every player's game uses on this server. Changes apply from the next Start; changed values are blue, ↺ puts one back.");
+}
+
+/// The balance editor under `title`: the Balance tab's, or one match's own
+/// (Games page, `matches.rs`).
+pub fn editor(ui: &mut egui::Ui, st: &mut State, changes: &mut Map<String, Value>, title: &str, help: &str) {
+    card(ui, title, |ui| {
+        hint(ui, help);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let before = st.game;

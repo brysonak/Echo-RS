@@ -52,6 +52,10 @@ pub enum GameCmd {
     /// An arena match's rule (`rules::API_NAMES`, case ignored) set now, as
     /// if a player had set it on the RULES screen.
     Rule { name: String, value: i32 },
+    /// The match's own balance changes (as the Balance tab's file: document
+    /// -> partial object), on top of the server's; replaces any it had.
+    /// Combat, arena and the social lobby alike.
+    Balance(serde_json::Map<String, serde_json::Value>),
 }
 
 fn channel() -> &'static broadcast::Sender<Arc<(Target, GameCmd)>> {
@@ -88,6 +92,16 @@ pub fn parse_game_rule(line: &str) -> Option<(Target, GameCmd)> {
     (!name.is_empty()).then_some((target, GameCmd::Rule { name, value }))
 }
 
+/// `game-balance TARGET {JSON}`: the JSON is the rest of the line (`{}`:
+/// back to the server's own).
+pub fn parse_game_balance(line: &str) -> Option<(Target, GameCmd)> {
+    let rest = line.trim_start().strip_prefix("game-balance")?;
+    let rest = rest.trim_start();
+    let (target, json) = rest.split_once(char::is_whitespace)?;
+    let serde_json::Value::Object(m) = serde_json::from_str(json.trim()).ok()? else { return None };
+    Some((Target::parse(target), GameCmd::Balance(m)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,11 +121,21 @@ mod tests {
 
     #[test]
     fn game_rule_lines() {
-        let (t, GameCmd::Rule { name, value }) = parse_game_rule("game-rule 6793 ROUND COUNT 5").unwrap();
+        let (t, GameCmd::Rule { name, value }) = parse_game_rule("game-rule 6793 ROUND COUNT 5").unwrap() else { panic!() };
         assert_eq!((t, name.as_str(), value), (Target::Some(vec!["6793".into()]), "ROUND COUNT", 5));
-        let (_, GameCmd::Rule { name, value }) = parse_game_rule("game-rule all overtime off").unwrap();
+        let (_, GameCmd::Rule { name, value }) = parse_game_rule("game-rule all overtime off").unwrap() else { panic!() };
         assert_eq!((name.as_str(), value), ("overtime", 0));
         assert!(parse_game_rule("game-rule 6793 5").is_none(), "no rule name");
         assert!(parse_game_rule("rules-reload").is_none());
+    }
+
+    #[test]
+    fn game_balance_lines() {
+        let (t, GameCmd::Balance(m)) = parse_game_balance(r#"game-balance 6792 {"mp_arena_punch": {"a b": 2}}"#).unwrap() else { panic!() };
+        assert_eq!(t, Target::Some(vec!["6792".into()]));
+        assert_eq!(m["mp_arena_punch"]["a b"], 2);
+        assert!(parse_game_balance("game-balance 6792 {}").is_some());
+        assert!(parse_game_balance("game-balance 6792 [1]").is_none());
+        assert!(parse_game_balance("game-balance 6792").is_none());
     }
 }
