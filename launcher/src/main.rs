@@ -788,6 +788,9 @@ struct App {
     playit_help: bool,
     /// The status file as last read, and when.
     servers: (Option<Instant>, Option<serde_json::Value>),
+    /// Games page, per running match (by UDP port): the rule picked in its
+    /// editor and the value typed for it.
+    match_edit: std::collections::HashMap<u64, (usize, i32)>,
     /// The replay bot key this launcher was given, and a link in progress.
     linked: Option<replays::Linked>,
     /// The Discord sign-in going on, and its cancel switch.
@@ -866,6 +869,7 @@ impl App {
             updater,
             playit_help: false,
             servers: (None, None),
+            match_edit: Default::default(),
             linked: replays::load_key(),
             sign_in: Default::default(),
             sign_in_cancel: Default::default(),
@@ -1280,7 +1284,122 @@ fn chips(ui: &mut egui::Ui, list: &[(&str, &str)], off: &mut Vec<String>) {
 }
 
 
+/// An arena match's rules as its RULES screen names them (the server's
+/// `rules::API_NAMES`), with their range; `None`: on/off.
+const MATCH_RULES: [(&str, Option<(i32, i32)>); 22] = [
+    ("MINUTES", Some((0, 60))),
+    ("SECONDS", Some((0, 59))),
+    ("BLUE SCORE", Some((0, 99))),
+    ("ORANGE SCORE", Some((0, 99))),
+    ("DISC LOCATION", Some((0, 2))),
+    ("GOAL STOPS TIME", None),
+    ("RESPAWN TIME", Some((0, 99))),
+    ("CATAPULT TIME", Some((0, 99))),
+    ("ROUND COUNT", Some((1, 99))),
+    ("ROUNDS PLAYED", Some((0, 1))),
+    ("ROUND WAIT TIME", Some((0, 59))),
+    ("CARRY POINTS OVER", None),
+    ("BLUE ROUNDS WON", Some((0, 99))),
+    ("ORANGE ROUNDS WON", Some((0, 99))),
+    ("OVERTIME", Some((0, 2))),
+    ("STANDARD CHASSIS", None),
+    ("MERCY ENABLED", None),
+    ("MERCY SCORE DIFF", Some((0, 99))),
+    ("TEAM ONLY VOICE", None),
+    ("DISC CURVE", None),
+    ("SELF-GOALING", None),
+    ("GOALIE PING ADV", None),
+];
+
 impl App {
+    /// Games page, server running: each match now, with its own rules
+    /// (`game-rule PORT RULE VALUE`: that match only, at once; the Balance
+    /// tab's Apply changes every server) and whether god voice reaches it
+    /// (`god-target`).
+    fn running_matches(&mut self, ui: &mut egui::Ui) {
+        if self.servers.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            self.servers = (Some(Instant::now()), std::fs::read_to_string(status_path()).ok().and_then(|t| serde_json::from_str(&t).ok()));
+        }
+        let servers = self.servers.1.as_ref().and_then(|d| d["servers"].as_array().cloned()).unwrap_or_default();
+        let busy: Vec<serde_json::Value> = servers.into_iter().filter(|s| s["session"].is_object()).collect();
+        let all_hear = !busy.is_empty() && busy.iter().all(|s| s["god_voice"].as_bool().unwrap_or(true));
+        let mut lines: Vec<String> = Vec::new();
+        card(ui, "Running matches", |ui| {
+            hint(ui, "Change one match's rules while it is played, or speak to it alone with god voice. The Balance tab changes every server at once.");
+            if busy.is_empty() {
+                return hint(ui, "No matches right now.");
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("God voice").strong());
+                ui.label(RichText::new(if all_hear { "every match hears it" } else { "only the matches marked below" }).color(c_muted()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !all_hear && ui.button("Speak to all").clicked() {
+                        lines.push("god-target all".into());
+                    }
+                });
+            });
+            for s in &busy {
+                let port = s["port"].as_u64().unwrap_or(0);
+                let x = &s["session"];
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("UDP {port}")).strong());
+                    ui.label(RichText::new(format!("{} · {}", x["mode"].as_str().unwrap_or("?"), x["map"].as_str().unwrap_or(""))).color(c_muted()));
+                    if let Some(line) = score_line(&x["score"]) {
+                        ui.label(RichText::new(line).color(c_accent()));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let hears = s["god_voice"].as_bool().unwrap_or(false);
+                        if hears && !all_hear {
+                            pill(ui, "🎙 god voice", c_green());
+                        }
+                        if ui.button("🎙 Speak only here").on_hover_text("God voice goes to this match alone; the others carry on undisturbed").clicked() {
+                            lines.push(format!("god-target {port}"));
+                        }
+                    });
+                });
+                let rules = x["rules"].as_object();
+                let Some(rules) = rules else {
+                    hint(ui, "Its rules can't be changed here (only arena matches have them).");
+                    continue;
+                };
+                let (pick, value) = self.match_edit.entry(port).or_insert((0, 0));
+                ui.horizontal(|ui| {
+                    let before = *pick;
+                    egui::ComboBox::from_id_salt(("match-rule", port)).selected_text(MATCH_RULES[*pick].0).width(200.0).show_ui(ui, |ui| {
+                        for (i, (n, _)) in MATCH_RULES.iter().enumerate() {
+                            let now = rules.get(*n).and_then(|v| v.as_i64()).map_or(String::new(), |v| format!("  ({v})"));
+                            ui.selectable_value(pick, i, format!("{n}{now}"));
+                        }
+                    });
+                    let (name, range) = MATCH_RULES[*pick];
+                    let current = rules.get(name).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    if *pick != before {
+                        *value = current;
+                    }
+                    match range {
+                        Some((lo, hi)) => {
+                            ui.add(egui::DragValue::new(value).range(lo..=hi));
+                        }
+                        None => {
+                            let mut on = *value != 0;
+                            ui.checkbox(&mut on, "on");
+                            *value = i32::from(on);
+                        }
+                    }
+                    ui.label(RichText::new(format!("now {current}")).color(c_muted()));
+                    if ui.add_enabled(*value != current, egui::Button::new("Apply to this match")).clicked() {
+                        lines.push(format!("game-rule {port} {name} {value}"));
+                    }
+                });
+            }
+        });
+        for l in lines {
+            self.send_line(&l);
+        }
+    }
+
     fn servers_ui(&mut self, ui: &mut egui::Ui, live: bool) {
         if !live {
             return hint(ui, "The server isn't running. Press Start, and its game servers show here: who is in each, their ping, the match and its score, and the lobby ID.");
@@ -1902,6 +2021,10 @@ impl App {
                 hint(ui, "Modes and maps can be changed while the server is stopped.");
             }
         });
+        if live {
+            ui.add_space(12.0);
+            self.running_matches(ui);
+        }
         // A running server switches its games to the new rate at once.
         if self.setup.frame_hz != hz_before {
             self.send_frame_hz(self.setup.frame_hz);

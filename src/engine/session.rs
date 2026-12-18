@@ -236,6 +236,9 @@ const DISC_COUNTS: u32 = 15;
 const PIN_SLIP_M: f32 = 0.05;
 /// The least time between two such snaps.
 const PIN_REBUMP: Duration = Duration::from_millis(500);
+/// The holder's states in a row with its count ahead of the server's before
+/// the server moves past it (one can race a grant; a run of them cannot).
+const HOLDER_AHEAD_STATES: u8 = 6;
 const ENTRANT_HEADER: usize = 0x68;
 
 const TEAM_BLUE: u8 = 0;
@@ -1009,6 +1012,9 @@ struct Arena {
     disc_resets: u32,
     /// The disc holder's own reset count, from its last transform.
     client_resets: Option<u32>,
+    /// Holder states in a row whose own count was ahead of the server's
+    /// (`HOLDER_AHEAD_STATES`).
+    holder_ahead: u8,
     /// When a game last had to be snapped back to the goal-pinned disc.
     pin_bumped: Option<Instant>,
     /// The last player the server granted the disc to (handle).
@@ -1136,6 +1142,7 @@ impl Arena {
             goal_flight: 0,
             goal_watch: None,
             client_resets: None,
+            holder_ahead: 0,
             pin_bumped: None,
             goals_armed: false,
             schedule: Vec::new(),
@@ -1499,7 +1506,18 @@ impl Arena {
         if let Some(p) = self.last_disc.take() {
             self.parked = Some(p);
         }
-        let moving = self.holder_state.as_deref().and_then(msg::disc_velocity).filter(|v| v.iter().any(|x| x.abs() >= super::disc_sim::REST_SPEED));
+        let speed = |v: &[f32; 3]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        // A disc in a hand reports no velocity of its own: the hand's, as
+        // measured from the holder's last states (mm/µs), lets it drift on
+        // from the hand as native's does, not hang where it was let go.
+        let hand = self.disc_fill.as_ref().filter(|f| f.at.elapsed() < Duration::from_secs(1)).map(|f| f.vel.map(|x| x * 1000.0));
+        let moving = self
+            .holder_state
+            .as_deref()
+            .and_then(msg::disc_velocity)
+            .filter(|v| speed(v) >= super::disc_sim::STILL)
+            .or(hand)
+            .filter(|v| speed(v) >= super::disc_sim::STILL);
         self.sim = match (self.parked, moving) {
             (Some((x, y, z)), Some(v)) => Some(([x as f32 / 1000.0, y as f32 / 1000.0, z as f32 / 1000.0], v)),
             _ => None,
@@ -1515,8 +1533,13 @@ impl Arena {
     /// Move the reset count past every client's, so they snap to the
     /// server's disc. Native goals: client at 2 -> server 3, client at 5 ->
     /// server 6. Without a client count, +3 as before.
+    /// Never backwards: when the server's own count is already ahead of the
+    /// holder's (a grant or a re-stamp since that state), holder + 1 would
+    /// fall behind what the other games hold, and they would ignore the
+    /// server's disc (a goal's pin): their copy stayed loose.
     fn bump_resets(&mut self) {
         self.disc_resets = match self.client_resets.take() {
+            Some(c) if resets_ahead(self.disc_resets, c) => self.disc_resets + 1,
             Some(c) => c + 1,
             None => self.disc_resets + 3,
         } % DISC_COUNTS;
@@ -2078,6 +2101,8 @@ pub struct Session {
     /// The latest a late joiner can push `close_at` to (each one used to add
     /// `LATE_JOIN_GRACE` again: spectators kept a finished match open 30 s).
     close_cap: Option<Instant>,
+    /// The backend has heard the session Ended (`tell_ended_once_empty`).
+    ended_told: bool,
     /// A finished public match's "return to lobby" event, as sent: anyone who
     /// joins after it gets it too, so their game goes to the lobby.
     return_ev: Option<Vec<u8>>,
@@ -2456,6 +2481,7 @@ impl Session {
             ever_joined: false,
             close_at: None,
             close_cap: None,
+            ended_told: false,
             return_ev: None,
             had_players: false,
             spectators_since: None,
@@ -2547,6 +2573,11 @@ impl Session {
             "map": super::filter::level_label(self.info.level),
             "score": score,
             "players": players,
+            // An arena match's rules (`rules::API_NAMES` -> value): what the
+            // launcher's per-match editor starts from (`game-rule`).
+            "rules": (!self.social && self.arena_level && self.combat.is_none()).then(|| {
+                rules::API_NAMES.iter().zip(self.arena.rules.v.iter()).map(|(n, v)| ((*n).to_string(), serde_json::json!(v))).collect::<serde_json::Map<_, _>>()
+            }),
         })
     }
 
@@ -4413,6 +4444,23 @@ impl Session {
             }
             debug!(slot = owner, resets = self.arena.disc_resets, "disc taken without a grab (headbutt?): others snap to it");
         }
+        // Safety net (a disc unsynced for everyone at once, 2026-12): the
+        // holder's game counts past the server's. Its states go out stamped
+        // with the server's lower count, which every other game ignores: the
+        // disc stands still for them while it moves for the holder, for
+        // good. A few such states in a row: the server's count moves past
+        // the holder's, as for a headbutt, and everyone snaps to its disc.
+        if handle == self.arena.granted && !self.arena.server_disc && resets_ahead(client_count, self.arena.disc_resets) {
+            self.arena.holder_ahead = self.arena.holder_ahead.saturating_add(1);
+            if self.arena.holder_ahead >= HOLDER_AHEAD_STATES {
+                let was = self.arena.disc_resets;
+                self.arena.disc_resets = (client_count + 1) % DISC_COUNTS;
+                self.arena.holder_ahead = 0;
+                info!(slot = owner, holder_count = client_count, was, resets = self.arena.disc_resets, "disc desync: the holder's count was ahead of the server's; moved past it so everyone snaps to the holder's disc");
+            }
+        } else {
+            self.arena.holder_ahead = 0;
+        }
         self.arena.client_resets = Some(client_count);
         self.arena.disc_owner = handle;
         if self.arena.server_disc && (self.arena.phase == Phase::Playing || free_play) {
@@ -4858,6 +4906,9 @@ impl Session {
         let l = p.t.stats;
         info!(%addr, slot = p.slot, players = self.player_count(), ping_ms = ?p.t.ping_us().map(|u| (u + 500) / 1000), loss_pct = format_args!("{:.1}", l.loss_pct()), net_loss_pct = format_args!("{:.1}", l.net_loss_pct()), late = l.mb_late, resends = l.resends, dropped_here = l.bad_mac + l.bad_iv + l.bad_decrypt, stalls_50ms = l.mb_stalls, undecoded = l.undecoded, told = l.told, stalled_ms = l.mb_stall_ms, same_pose_pct = format_args!("{:.1}", same_pct(p.poses_same, p.poses)), "player left");
         self.last_activity = Instant::now();
+        // The last one out of a finished match: now the backend hears Ended
+        // (after their own removal, which is queued above).
+        self.tell_ended_once_empty();
     }
 
     /// A public match has sent everyone back to the lobby: end the session
@@ -4928,21 +4979,40 @@ impl Session {
         self.set_closing(now + PUBLIC_END_GRACE);
     }
 
-    /// The session ends at `at`. The backend hears it has ended now: its
-    /// matchmaker then stops sending people into the finished match (a
-    /// spectator sent back to the lobby was put straight back in, 2026-12-10).
+    /// The session ends at `at`. The backend hears Locked now (its
+    /// matchmaker sends nobody new), and Ended once everyone has gone
+    /// (`tell_ended_once_empty`). Not Ended at once: on Ended the backend
+    /// shuts the match down with a 2 s grace and then disconnects every
+    /// player still in it from the backend itself (atlas `MatchShutdown`
+    /// grace 2, `MatchTerminate` -> `SessionDisconnect`). Players leave
+    /// within ~3 s, but party members wait for their leader and left later:
+    /// their game lost its login, went black and had to be restarted.
     fn set_closing(&mut self, at: Instant) {
         self.close_at = Some(at);
         self.close_cap = Some(at + LATE_JOIN_GRACE);
         self.fleet_out.push(env(Em::LobbySessionEvent(pb::LobbySessionEventMessage {
             lobby_session_id: self.info.lobby.to_string(),
-            code: pb::lobby_session_event_message::Code::Ended as i32,
+            code: pb::lobby_session_event_message::Code::Locked as i32,
         })));
+        self.tell_ended_once_empty();
     }
 
-    /// Whether `set_closing` has told the backend the session ended.
+    /// A closing session with nobody left in it: the backend hears it Ended
+    /// now (once), so the matchmaker forgets it.
+    fn tell_ended_once_empty(&mut self) {
+        if self.close_at.is_some() && !self.ended_told && self.peers.is_empty() {
+            self.ended_told = true;
+            info!(lobby = %self.info.lobby, "finished match empty: told the backend it ended");
+            self.fleet_out.push(env(Em::LobbySessionEvent(pb::LobbySessionEventMessage {
+                lobby_session_id: self.info.lobby.to_string(),
+                code: pb::lobby_session_event_message::Code::Ended as i32,
+            })));
+        }
+    }
+
+    /// Whether the backend has heard the session Ended.
     pub fn backend_told_ended(&self) -> bool {
-        self.close_cap.is_some()
+        self.ended_told
     }
 
     /// When a finished match's session ends: `close_at`; but players sent
@@ -6018,7 +6088,9 @@ impl Session {
         // back in) the rules frame doesn't move, so the wire frame paces
         // them instead: otherwise a pause begun on a stats frame would send
         // them every frame until play resumed.
-        let stats_phase = matches!(self.arena.phase, Phase::Playing | Phase::Goal);
+        // A private match's pre-match too (native 2026-12-08: every 3 s
+        // there, empty after a restart), so its scoreboard shows the reset.
+        let stats_phase = matches!(self.arena.phase, Phase::Playing | Phase::Goal) || (self.arena.private && self.arena.phase == Phase::Waiting);
         let paced = if frozen { wf % (3 * frame_hz()) == 0 } else { f % (3 * frame_hz()) == 0 };
         let soon = self.arena.stats_soon > 0 && {
             self.arena.stats_soon -= 1;
@@ -7539,6 +7611,7 @@ impl Session {
         let changed = self.arena.rules.press(i, inc);
         if changed {
             self.apply_rule(i);
+            self.unready_teams("rules press");
         }
         self.send_event(EV_SETTING_CHANGED, MOD_MATCH);
         if (page, row) == (1, 2) {
@@ -7559,11 +7632,34 @@ impl Session {
             return;
         }
         self.apply_rule(i);
+        self.unready_teams("rules set (API)");
         self.send_event(EV_SETTING_CHANGED, MOD_MATCH);
         if i == rules::ROW_RESPAWN_TIME {
             self.send_event(EV_RULES_PANEL_1_2, MOD_RULES_PANEL);
         }
         info!(%from, rule = rules::API_NAMES[i], value = self.arena.rules.v[i], "rules set (API)");
+    }
+
+    /// The host sets one of this match's rules (`game-rule`, for one game
+    /// while it runs; the others keep theirs): as if set on its RULES
+    /// screen. Arena only. The value as it took (clamped to the rule's
+    /// range).
+    pub fn host_rule(&mut self, name: &str, value: i32) -> Result<i32, String> {
+        if !self.arena_level || self.social {
+            return Err("not an arena match".into());
+        }
+        let Some(i) = rules::API_NAMES.iter().position(|n| n.eq_ignore_ascii_case(name.trim())) else {
+            return Err(format!("no such rule (one of: {})", rules::API_NAMES.join(", ")));
+        };
+        if self.arena.rules.set(i, value) {
+            self.apply_rule(i);
+            self.unready_teams("rules set by the host");
+            self.send_event(EV_SETTING_CHANGED, MOD_MATCH);
+            if i == rules::ROW_RESPAWN_TIME {
+                self.send_event(EV_RULES_PANEL_1_2, MOD_RULES_PANEL);
+            }
+        }
+        Ok(self.arena.rules.v[i])
     }
 
     /// The host's rules were loaded again (`rules-reload`). Everyone gets
@@ -7595,10 +7691,25 @@ impl Session {
             }
         }
         if !changed.is_empty() {
+            self.unready_teams("rules reloaded");
             self.send_event(EV_SETTING_CHANGED, MOD_MATCH);
             self.send_event(EV_RULES_PANEL_1_2, MOD_RULES_PANEL);
         }
         info!(lobby = %self.info.lobby, ?changed, "rules reloaded: the host's changes on this private match's RULES screen");
+    }
+
+    /// A private match's rules changed before it started: both teams must
+    /// ready again on the new rules (a team ready on the old ones no longer
+    /// counts).
+    fn unready_teams(&mut self, why: &str) {
+        let a = &mut self.arena;
+        if !a.private || a.phase != Phase::Waiting || a.ready == [false; 2] {
+            return;
+        }
+        a.ready = [false; 2];
+        a.set_var(VAR_BLUE_READY, Val::Lo8(0));
+        a.set_var(VAR_ORANGE_READY, Val::Lo8(0));
+        info!(why, "private match: rules changed, both teams unready");
     }
 
     /// Publish rule `i` (setting var and what it drives).
@@ -7923,6 +8034,12 @@ impl Session {
             p.stats = Stats::default();
             p.extra = super::stats::ArenaExtra::default();
         }
+        // Everyone's scoreboard to zero now (native, private restart
+        // 2026-12-08: each player's `{}` and zeroed team totals at once, and
+        // again a frame later). Ours sent none until the next round played,
+        // so the old match's stats stayed up.
+        self.send_stats();
+        self.arena.stats_soon = 1;
         if keep_rules {
             // Rematch: the same rules again (re-derive what each one sets).
             self.arena.rules = rules;
@@ -8520,17 +8637,29 @@ mod server_mute_tests {
         assert_eq!(a.round_counter(), 0);
     }
 
-    /// A finished public match tells the backend it ended at once (so the
-    /// matchmaker sends nobody more), and late joiners can't keep pushing
-    /// the end back: at most `LATE_JOIN_GRACE` past the first end.
+    /// A finished public match is locked for the backend at once (so the
+    /// matchmaker sends nobody more) but told Ended only once everyone has
+    /// gone: on Ended the backend disconnects whoever is still in the match
+    /// 2 s later (party members, who leave after their leader). Late
+    /// joiners can't keep pushing the end back: at most `LATE_JOIN_GRACE`
+    /// past the first end.
     #[test]
-    fn a_finished_match_ends_for_the_backend_at_once() {
+    fn a_finished_match_ends_for_the_backend_once_everyone_left() {
         let info = SessionInfo { lobby: Uuid::nil(), mode: 0, level: msg::LEVEL_SOCIAL };
         let mut s = Session::new(info, 1);
+        let code = |s: &Session, c: pb::lobby_session_event_message::Code| s.fleet_out.iter().filter(|e| matches!(&e.message, Some(Em::LobbySessionEvent(ev)) if ev.code == c as i32)).count();
+        let (a, b): (SocketAddr, SocketAddr) = ("10.0.0.1:6794".parse().unwrap(), "10.0.0.2:6794".parse().unwrap());
+        s.peers.insert(a, joined_peer(Uuid::new_v4()));
+        s.peers.insert(b, joined_peer(Uuid::new_v4()));
         s.public_match_over();
-        let ended = |s: &Session| s.fleet_out.iter().filter(|e| matches!(&e.message, Some(Em::LobbySessionEvent(ev)) if ev.code == pb::lobby_session_event_message::Code::Ended as i32)).count();
-        assert_eq!(ended(&s), 1);
+        assert_eq!(code(&s, pb::lobby_session_event_message::Code::Locked), 1);
+        assert_eq!(code(&s, pb::lobby_session_event_message::Code::Ended), 0, "players still in it");
+        s.drop_peer(a, None);
+        assert_eq!(code(&s, pb::lobby_session_event_message::Code::Ended), 0, "the party member is still leaving");
+        s.drop_peer(b, None);
+        assert_eq!(code(&s, pb::lobby_session_event_message::Code::Ended), 1);
         assert!(s.backend_told_ended());
+        s.fleet_out.clear();
         let cap = s.close_cap.expect("cap");
         // As if the first end were now and its cap a second off.
         s.close_at = Some(Instant::now());
@@ -8867,6 +8996,50 @@ mod server_mute_tests {
         press[20..24].copy_from_slice(&2u32.to_le_bytes());
         s.on_rules_press(a, &press, true);
         assert!(!s.team_only_voice(), "switched off before the start");
+    }
+
+    /// A private match's rules changed after a team readied: both teams
+    /// ready again (ready on the old rules no longer counts).
+    #[test]
+    fn a_rule_change_unreadies_both_teams() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: MODE_ARENA_PRIVATE, level: LEVEL_ARENA };
+        let mut s = Session::new(info, 1);
+        let a: SocketAddr = "10.0.0.1:1".parse().unwrap();
+        s.peers.insert(a, joined_peer(Uuid::from_u128(1)));
+        s.arena.ready = [true, false];
+        s.arena.set_var(VAR_BLUE_READY, Val::Lo8(1));
+        let mut press = vec![0u8; 24];
+        press[4] = 1;
+        // Round minutes, page 0 row 0.
+        s.on_rules_press(a, &press, false);
+        assert_eq!(s.arena.ready, [false; 2]);
+        assert!(s.arena.vars.contains(&(VAR_BLUE_READY, Val::Lo8(0))));
+        assert!(s.arena.vars.contains(&(VAR_ORANGE_READY, Val::Lo8(0))));
+        // Once playing, a rule change leaves the (spent) flags alone.
+        s.arena.ready = [true, true];
+        s.arena.phase = Phase::Playing;
+        s.on_rules_press(a, &press, true);
+        assert_eq!(s.arena.ready, [true, true]);
+    }
+
+    /// A private restart zeroes everyone's scoreboard at once (native: each
+    /// player's `{}` and zero team totals), and pre-match keeps sending them.
+    #[test]
+    fn a_private_restart_zeroes_the_scoreboard() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: MODE_ARENA_PRIVATE, level: LEVEL_ARENA };
+        let mut s = Session::new(info, 1);
+        let a: SocketAddr = "10.0.0.1:1".parse().unwrap();
+        let mut p = joined_peer(Uuid::from_u128(1));
+        p.slot = Some(0);
+        p.stats.v[0] = 4;
+        s.peers.insert(a, p);
+        s.private_reset(false);
+        let q = &s.peers[&a].t.queued_reliable;
+        let stat: Vec<&Vec<u8>> = q.iter().filter(|m| m.0 == STAT_UPDATE).map(|m| &m.1).collect();
+        assert_eq!(stat.len(), 1, "sent at once");
+        assert_eq!(&stat[0][4..], b"{}\0");
+        assert_eq!(q.iter().filter(|m| m.0 == TEAM_STAT_UPDATE).count(), 2);
+        assert_eq!(s.arena.stats_soon, 1, "and again a frame later");
     }
 
     /// Public matches leave voice open unless the host turned
@@ -10469,6 +10642,31 @@ mod arena_end_tests {
         assert_eq!(msg::disc_transform(&d), msg::disc_transform(&captured().disc_physics), "position untouched");
         msg::write_disc_velocity(&mut d, [100.0, -100.0, 0.0]);
         assert_eq!(msg::disc_velocity(&d), Some([79.96875, -48.0, 0.0]), "clamped to the field");
+    }
+
+    /// A goal's bump never moves the count backwards: with the server
+    /// already past the last holder's count, holder + 1 would be behind what
+    /// the other games hold, and they would keep their own disc, loose.
+    #[test]
+    fn a_goal_bump_never_goes_behind_the_server() {
+        let mut a = Arena::new(1, false);
+        a.disc_resets = 5;
+        a.client_resets = Some(5);
+        a.bump_resets();
+        assert_eq!(a.disc_resets, 6, "native: holder + 1");
+        a.disc_resets = 7;
+        a.client_resets = Some(5);
+        a.bump_resets();
+        assert_eq!(a.disc_resets, 8, "past the server's own, not back to 6");
+        // Across the wrap (0..=14).
+        a.disc_resets = 1;
+        a.client_resets = Some(13);
+        a.bump_resets();
+        assert_eq!(a.disc_resets, 2);
+        a.disc_resets = 14;
+        a.client_resets = Some(14);
+        a.bump_resets();
+        assert_eq!(a.disc_resets, 0);
     }
 
     /// Time up while a player's client flies the disc: the server pins it and

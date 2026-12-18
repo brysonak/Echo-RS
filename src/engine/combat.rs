@@ -224,6 +224,10 @@ const GAUSS_CHECKPOINT: [u64; 2] = [0xe37e_071c_0a59_9abb, 0x85fd_88ca_2c40_93e0
 /// (native Gauss, 479.30 s and 500.67 s).
 const GAUSS_DOOR_OPEN: u64 = 0x4e31_3900_d6bd_9f8c;
 const GAUSS_DOOR_OPEN_AFTER: f32 = 21.36;
+/// An all-ones symbol on these (filter 5) at Gauss checkpoint 1 and 2, right
+/// after `GS_CHECKPOINT` (native client recording netrec-gauss2-20261116,
+/// 266.9 s and 435.2 s): the level's script for that section's doors.
+const GAUSS_SECTION_HANDLES: [u16; 2] = [0x15f, 0x16f];
 /// Native, in the team room after a capture round: a global event (module
 /// and handle all ones, filter 5) 3.07 s and 4.05 s in (Dyson and Combustion
 /// both, 18.57 s and 19.55 s after the round's win).
@@ -2181,6 +2185,13 @@ impl Combat {
                 out.push(Out::Event(PAYLOAD_CHECKPOINT_EVENTS[i.min(1)], OBJECT_MODULE, p.handle, FILTER_ALL));
             }
             out.extend(self.announce(MOD_GAME_STATE, &GS_CHECKPOINT[i.min(1)..=i.min(1)]));
+            // The section's doors (as Fission's 0xeb/0xec): without it
+            // Gauss's doors past checkpoint 2 stayed locked (VM, 2026-12-17).
+            if self.level == LEVEL_GAUSS
+                && let Some(&h) = GAUSS_SECTION_HANDLES.get(i)
+            {
+                out.push(Out::Event(u64::MAX, OBJECT_MODULE, h, FILTER_ALL));
+            }
             if self.level == LEVEL_GAUSS && i == 0 {
                 out.extend(self.announce(MOD_GAUSS_CHECKPOINT, &GAUSS_CHECKPOINT));
                 if let Some(p) = self.payload.as_mut() {
@@ -3554,6 +3565,29 @@ mod tests {
         assert_eq!(open(&run(&mut c, 7.0, &away)), 1, "once, as the door opens");
         assert_eq!(var(&c, VAR_GAUSS_DOOR), Some(Val::Lo32(0)));
         assert_eq!(open(&run(&mut c, 10.0, &away)), 0);
+    }
+
+    /// Gauss checkpoint 2 (VM 2026-12-17: its doors stayed locked): the
+    /// section's all-ones event on 0x16f and native's level vars at 0x78.
+    #[test]
+    fn gauss_checkpoint_two_opens_its_section() {
+        let mut c = playing(gauss());
+        c.payload.as_mut().expect("p").dist = 77.0;
+        let me = on_payload(&mut c, 1);
+        let v = run(&mut c, 2.0, &[me]);
+        assert!(v.contains(&Out::Event(u64::MAX, OBJECT_MODULE, 0x15f, FILTER_ALL)), "checkpoint 1's section");
+        assert!(!v.contains(&Out::Event(u64::MAX, OBJECT_MODULE, 0x16f, FILTER_ALL)));
+        let cp2 = c.payload.as_ref().expect("p").track.checkpoints[1];
+        {
+            let p = c.payload.as_mut().expect("p");
+            p.dist = cp2 - 0.5;
+            p.hold = 0.0;
+        }
+        let me = on_payload(&mut c, 1);
+        let v = run(&mut c, 30.0, &[me]);
+        assert_eq!(v.iter().filter(|o| **o == Out::Event(u64::MAX, OBJECT_MODULE, 0x16f, FILTER_ALL)).count(), 1, "{v:?}");
+        assert_eq!(var(&c, 0x1856_51ce_8e5f_1fb4), Some(Val::Raw(0x0000_022c_0000_0003)));
+        assert_eq!(var(&c, 0x6f30_2d48_1f8e_d74c), Some(Val::Raw(1)));
     }
 
     /// A private match waits for every team with players to be ready

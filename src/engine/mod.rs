@@ -24,6 +24,7 @@ pub mod props;
 pub mod rules;
 pub mod session;
 pub mod stats;
+pub mod target;
 pub mod transport;
 pub mod veilnet;
 pub mod walls;
@@ -93,7 +94,9 @@ const EVENT_MIN_SLEEP: Duration = Duration::from_millis(1);
 pub static LIVE: parking_lot::Mutex<BTreeMap<u32, serde_json::Value>> = parking_lot::const_mutex(BTreeMap::new());
 
 fn publish(idx: u32, port: u16, session: Option<&Session>) {
-    let v = serde_json::json!({ "instance": idx, "port": port, "session": session.map(Session::status) });
+    // `god_voice`: whether god voice is heard in this game now (`god-target`).
+    let god_voice = session.is_some_and(|s| god::target().matches(port, Some(s.info.lobby)));
+    let v = serde_json::json!({ "instance": idx, "port": port, "session": session.map(Session::status), "god_voice": god_voice });
     LIVE.lock().insert(idx, v);
 }
 
@@ -276,6 +279,7 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, ws: Ws, stop: &mut watch
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut frames = frame_ticks();
     let mut god = god::subscribe();
+    let mut host_cmds = target::subscribe();
     let mut outbox: Vec<pb::Envelope> = Vec::new();
 
     let event = cfg.drive == Drive::Event;
@@ -352,8 +356,24 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, ws: Ws, stop: &mut watch
                 // Lagged: frames dropped for a busy server; carry on.
                 if let Ok(f) = g
                     && let Some(s) = session.as_mut()
+                    && f.to.matches(port, Some(s.info.lobby))
                 {
                     s.god_voice(f.slot, &f.opus);
+                    send_udp(socket, s).await;
+                }
+            }
+            c = host_cmds.recv() => {
+                if let Ok(c) = c
+                    && let Some(s) = session.as_mut()
+                    && c.0.matches(port, Some(s.info.lobby))
+                {
+                    match &c.1 {
+                        target::GameCmd::Rule { name, value } => match s.host_rule(name, *value) {
+                            Ok(v) => info!(instance = idx, port, lobby = %s.info.lobby, rule = %name, value = v, "game-rule: set by the host"),
+                            Err(e) => warn!(instance = idx, port, lobby = %s.info.lobby, rule = %name, "game-rule: {e}"),
+                        },
+                    }
+                    s.flush_reliable();
                     send_udp(socket, s).await;
                 }
             }

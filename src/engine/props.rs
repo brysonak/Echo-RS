@@ -471,7 +471,7 @@ impl Entry {
         set_bit(&mut self.record, HELD, false);
         set_bit(&mut self.record, EXCLUSIVE, false);
         let v = velocity(&self.record).map(|x| x as f32);
-        let moving = v.iter().map(|x| x * x).sum::<f32>().sqrt() >= super::disc_sim::REST_SPEED;
+        let moving = v.iter().map(|x| x * x).sum::<f32>().sqrt() >= super::disc_sim::STILL;
         self.sim = moving.then(|| (position(&self.record).map(|x| x as f32), v, Instant::now()));
         if !moving {
             set_velocity(&mut self.record, [0.0; 3]);

@@ -3,6 +3,52 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.7.4 (2026-12-18)
+
+### Fixed
+- Black screen after a public match, mostly for party members. When a match
+  ended the server told the backend at once that the session had ended; the
+  backend then shuts the match down and, 2 seconds later, disconnects every
+  player still in it from the backend itself. Most players are gone by then,
+  but party members wait for their leader and leave a few seconds later:
+  their game lost its login, went black and had to be restarted. The backend
+  now hears the match is locked when it ends (nobody new is sent in) and that
+  it has ended only once the last player has left.
+- Combat, Surge (Gauss): reaching the second checkpoint opens its locked
+  doors. Only the first checkpoint's doors opened before; the second's
+  stayed shut for the rest of the match.
+- Arena: the disc can no longer come loose after a goal. A goal could move
+  the server's disc reset count backwards, behind games that were already
+  ahead, and those games then ignored the server's disc and kept their own.
+- Arena: a safety net for the disc going out of sync for everyone at once.
+  If the holder's game keeps reporting a disc count ahead of the server's,
+  the server catches up to it instead of everyone else disagreeing with the
+  holder (logged as "disc desync").
+- A disc or prop whose holder leaves no longer freezes in mid-air. The
+  server takes it over at its last speed as native does, however slow, and
+  it keeps drifting and bouncing until it comes to rest against something.
+  Before, anything slower than 0.2 m/s stopped dead where it was.
+- Private arena matches: changing a rule unreadies both teams.
+- Private arena matches: a restart sets the scoreboard back to 0 for
+  everyone (player and team stats), as native does, and the stats are sent
+  every 3 seconds before the match starts.
+
+### Added
+- Per-match rules: the Games page of the launcher and the VM app lists each
+  running match. Pick a rule, set its value and press "Apply to this match":
+  only that match changes, at once, as if set on its RULES screen. The
+  Balance tab still changes every server. On the command line:
+  `game-rule PORT RULE VALUE` (a match by its UDP port or lobby ID, several
+  separated by commas, or `all`; the rule as named on the RULES screen,
+  such as `ROUND COUNT`, `on`/`off` for switches).
+- God voice to one match: "Speak only here" on a running match sends god
+  voice to that match alone, without interrupting the others; "Speak to all"
+  goes back to every match. On the command line: `god-target PORT|LOBBY|all`.
+  The control app can also set it over the god voice connection (frame
+  kind 2).
+- The status file lists each arena match's rules and whether it hears god
+  voice.
+
 ## 0.7.3 (2026-12-18)
 
 ### Fixed

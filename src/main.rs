@@ -508,8 +508,11 @@ async fn main() -> Result<()> {
     // `rules-reload [FILE]` (the game rules read again, live),
     // `disc-fill on|off` (held-disc gap filling),
     // `drain` (for an update: lock running matches, stop the idle servers,
-    // and exit once every one is empty), and `mute ID` / `unmute ID` (a
-    // player's voice, for everyone on the server).
+    // and exit once every one is empty), `mute ID` / `unmute ID` (a
+    // player's voice, for everyone on the server), `game-rule GAMES RULE
+    // VALUE` (one arena rule, as named on its RULES screen, for the games
+    // named by port or lobby id, or `all`, while they run) and `god-target
+    // GAMES` (which games hear god voice; `all` for every one).
     let (limits_tx, mut limits_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, usize)>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
@@ -528,6 +531,16 @@ async fn main() -> Result<()> {
             if let (Some("disc-fill"), Some(v @ ("on" | "off"))) = (line.split_whitespace().next(), line.split_whitespace().nth(1)) {
                 engine::session::set_disc_fill(v == "on");
                 tracing::info!(on = v == "on", "held-disc gap filling");
+                continue;
+            }
+            if let Some((to, cmd)) = engine::target::parse_game_rule(&line) {
+                let n = engine::target::send(to.clone(), cmd.clone());
+                tracing::info!(to = %to, ?cmd, game_servers = n, "game-rule: sent to the running games");
+                continue;
+            }
+            if line.split_whitespace().next() == Some("god-target") {
+                let rest = line.trim_start().strip_prefix("god-target").unwrap_or_default();
+                engine::god::set_target(engine::target::Target::parse(rest));
                 continue;
             }
             if line.split_whitespace().next() == Some("rules-reload") {

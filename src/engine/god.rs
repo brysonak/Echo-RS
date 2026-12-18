@@ -11,13 +11,20 @@
 //! Kind 1: one Opus packet, played as the voice of `slot` (255: the highest
 //! slot nobody is in). Whether, and where, a game plays voice for a slot
 //! with no player in it is what the first tests find out.
+//! Kind 2: which games hear it from here on (UTF-8, `target::Target`:
+//! `all`, or game server ports / lobby ids, comma separated), so the host
+//! can speak to one match without interrupting the others. The server's
+//! `god-target` control line sets the same.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
+
+use super::target::Target;
 use tokio::io::AsyncReadExt;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 
 pub const KIND_OPUS: u8 = 1;
+pub const KIND_TARGET: u8 = 2;
 /// No player's slot: the session picks a free one.
 pub const SLOT_FREE: u8 = 255;
 
@@ -25,6 +32,23 @@ pub const SLOT_FREE: u8 = 255;
 pub struct Frame {
     pub slot: u8,
     pub opus: Vec<u8>,
+    /// The games that play it (`set_target`).
+    pub to: Target,
+}
+
+fn current() -> &'static RwLock<Target> {
+    static T: OnceLock<RwLock<Target>> = OnceLock::new();
+    T.get_or_init(|| RwLock::new(Target::All))
+}
+
+/// Which games hear god voice from now on.
+pub fn set_target(t: Target) {
+    info!(to = %t, "god voice: speaking to");
+    *current().write().unwrap_or_else(|e| e.into_inner()) = t;
+}
+
+pub fn target() -> Target {
+    current().read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 fn channel() -> &'static broadcast::Sender<Arc<Frame>> {
@@ -72,7 +96,9 @@ async fn read_frames(sock: &mut tokio::net::TcpStream) -> u64 {
         if head[0] == KIND_OPUS && !data.is_empty() && len <= 1275 {
             n += 1;
             // Nobody listening (no game server yet) is fine.
-            let _ = channel().send(Arc::new(Frame { slot: head[1], opus: data }));
+            let _ = channel().send(Arc::new(Frame { slot: head[1], opus: data, to: target() }));
+        } else if head[0] == KIND_TARGET {
+            set_target(Target::parse(&String::from_utf8_lossy(&data)));
         }
     }
 }

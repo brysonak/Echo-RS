@@ -21,8 +21,13 @@ pub const FRICTION: f32 = 0.24;
 /// Friction never takes more than this share of the speed along the wall.
 pub const MIN_TANGENT_KEEP: f32 = 0.5;
 pub const RADIUS: f32 = 0.1;
-/// Slower than this (m/s), the disc stops.
+/// Slower than this (m/s) off a surface, the disc stops there.
 pub const REST_SPEED: f32 = 0.2;
+/// Slower than this (m/s) it is not moving at all: half the wire's velocity
+/// step (1/32 m/s). In the air a disc keeps any speed above it, however
+/// slow, as native's does: one a leaving player let go of drifts on from
+/// their hand instead of hanging frozen where it was.
+pub const STILL: f32 = 1.0 / 64.0;
 /// The longest step taken at once (s): a late frame doesn't throw the disc
 /// further than the walls are checked.
 pub const MAX_STEP: f32 = 0.1;
@@ -55,7 +60,7 @@ pub fn step(walls: Option<&Walls>, mut p: [f32; 3], mut v: [f32; 3], dt: f32) ->
     // A corner can turn it a few times in one step.
     for _ in 0..4 {
         let speed = len(v);
-        if speed < REST_SPEED {
+        if speed < STILL {
             return (p, [0.0; 3]);
         }
         if left <= 0.0 {
@@ -71,6 +76,10 @@ pub fn step(walls: Option<&Walls>, mut p: [f32; 3], mut v: [f32; 3], dt: f32) ->
                 p = std::array::from_fn(|k| p[k] + dir[k] * to_contact);
                 left -= to_contact / speed;
                 v = bounce(v, n);
+                // Slow off a surface: at rest against it (no shaking there).
+                if len(v) < REST_SPEED {
+                    return (p, [0.0; 3]);
+                }
             }
             None => {
                 p = std::array::from_fn(|k| p[k] + v[k] * left);
@@ -100,11 +109,30 @@ mod tests {
     }
 
     #[test]
-    fn in_the_air_it_keeps_its_speed_and_slow_discs_stop() {
+    fn in_the_air_it_keeps_its_speed_however_slow() {
         let (p, v) = step(None, [0.0; 3], [3.0, 0.0, -4.0], 0.05);
         assert_eq!(v, [3.0, 0.0, -4.0]);
         assert!((p[0] - 0.15).abs() < 1e-6 && (p[2] + 0.2).abs() < 1e-6);
-        assert_eq!(step(None, [1.0; 3], [0.1, 0.0, 0.0], 0.05), ([1.0; 3], [0.0; 3]));
+        // A slow drift (a hand letting go) goes on, as native's.
+        let (p, v) = step(None, [1.0; 3], [0.1, 0.0, 0.0], 0.05);
+        assert_eq!(v, [0.1, 0.0, 0.0]);
+        assert!((p[0] - 1.005).abs() < 1e-6);
+        assert_eq!(step(None, [1.0; 3], [0.01, 0.0, 0.0], 0.05), ([1.0; 3], [0.0; 3]), "below the wire's step: still");
+    }
+
+    #[test]
+    fn slow_off_a_wall_it_comes_to_rest() {
+        let w = super::super::walls::solid(super::super::msg::LEVEL_ARENA).expect("arena walls");
+        // Drifting at 0.3 m/s at a wall: it reaches it and rests there.
+        let (mut p, mut v) = ([0.0, 0.0, 0.0], [0.3, 0.0, 0.0]);
+        for _ in 0..(200 * 90) {
+            (p, v) = step(Some(w), p, v, 1.0 / 90.0);
+            if v == [0.0; 3] {
+                break;
+            }
+        }
+        assert_eq!(v, [0.0; 3], "at rest by {p:?}");
+        assert!(p[0] > 1.0, "it drifted to the wall first: {p:?}");
     }
 
     #[test]
