@@ -459,6 +459,16 @@ struct Peer {
     joined_at: Option<Instant>,
     /// Replicated-var acks logged so far (join trace).
     acks_logged: u32,
+    /// Slots of entrants this player's game has not been told of yet
+    /// (`JOIN_ROSTER_MAX`), in the order they will be: nothing from or about
+    /// them goes to it until then.
+    unseen: Vec<usize>,
+    /// When the server first saw this player's game in the match.
+    in_match_at: Option<Instant>,
+    /// When the next unseen entrant is introduced.
+    reveal_at: Option<Instant>,
+    /// When the game confirmed the match's vars (its loading screen's last wait).
+    loaded_at: Option<Instant>,
 }
 
 /// A joust: the first grab after a centre launch, within this far of the
@@ -557,6 +567,29 @@ pub fn set_disc_fill(on: bool) {
 
 const SPAWN_WAIT_MAX: Duration = Duration::from_secs(45);
 
+/// The most other entrants a game is told of before it is in the match
+/// (arena and combat; the rest are introduced once it is, `reveal_unseen`).
+///
+/// A game entering a match starts every known entrant's scripts in its first
+/// frame in the level, and the engine's deferred call queue holds 960 calls
+/// ("CDeferredMethodQueue buffer has exceeded max number of calls (960)",
+/// then the game crashes). Client logs of an 8v8 (2026-12-18): entering with
+/// 10 others known was fine; with 11, three of five were gone within 20 s;
+/// with 12 or more every one was (14 joins of 14, and the one whose own log
+/// we have crashed as above), while a game already in the match took
+/// entrants added one at a time, up to 15 present, without trouble. Native
+/// never had more than 9 other players to tell a joiner of (5v5), so 9 it is.
+const JOIN_ROSTER_MAX: usize = 9;
+/// Once a game is in the match (its spawn), how long until the first entrant
+/// it was not told of is introduced, and how long between them: each one's
+/// scripts then start in a frame of their own, as for a player joining later.
+const REVEAL_AFTER_SPAWN: Duration = Duration::from_millis(500);
+const REVEAL_EVERY: Duration = Duration::from_millis(150);
+/// A game that never spawns (a spectator's sends no equipment update) counts
+/// as in the match this long after it confirmed the match's vars, the last
+/// thing a game waits for on its loading screen (it is in under a second on).
+const REVEAL_LOADED_WAIT: Duration = Duration::from_secs(4);
+
 /// The other players' body traffic, held back until a newcomer spawns.
 fn is_body_state(ty: u64) -> bool {
     ty == PHYSICS || ty == PLAYER_STATE || ty == super::combat::TOUCH_STATE
@@ -587,6 +620,20 @@ impl Peer {
     /// spectator, if any) gets them after `SPAWN_WAIT_MAX`.
     fn spawned(&self) -> bool {
         self.equipment.is_some() || self.joined_at.is_some_and(|t| t.elapsed() > SPAWN_WAIT_MAX)
+    }
+
+    /// Whether this player's game has not been told of the entrant in `slot`
+    /// yet (`JOIN_ROSTER_MAX`): nothing from or about it goes there.
+    fn hides(&self, slot: Option<usize>) -> bool {
+        !self.unseen.is_empty() && slot.is_some_and(|s| self.unseen.contains(&s))
+    }
+
+    /// Whether the game is in the match by now, its first frames in the
+    /// level behind it: a player's has spawned; one watching (it never
+    /// spawns) confirmed the match's vars `REVEAL_LOADED_WAIT` ago.
+    fn in_match(&self) -> bool {
+        let watching = matches!(self.team, TEAM_SPECTATOR | TEAM_MODERATOR);
+        self.spawned() || (watching && self.loaded_at.is_some_and(|t| t.elapsed() >= REVEAL_LOADED_WAIT))
     }
 
     fn new(t: Transport) -> Self {
@@ -654,6 +701,10 @@ impl Peer {
             equipment: None,
             joined_at: None,
             acks_logged: 0,
+            unseen: Vec::new(),
+            in_match_at: None,
+            reveal_at: None,
+            loaded_at: None,
             ping_dirty: false,
             echo_ages: VecDeque::with_capacity(ECHO_SAMPLES),
             echo_logged: Instant::now(),
@@ -2521,10 +2572,7 @@ impl Session {
             }
             let team = god_team();
             self.god = Some(GodSpectator { slot, generation, team, entrant, heard: Instant::now() });
-            let owner = self.owner_state();
-            for a in self.joined() {
-                self.reliable_to(a, OWNER_STATE, &owner);
-            }
+            self.publish_owner_state();
             info!(slot, generation, team, "god voice: spectator SERVER added");
         }
         let g = self.god.as_mut().expect("set above");
@@ -2845,8 +2893,26 @@ impl Session {
     }
 
     fn relay_reliable(&mut self, from: SocketAddr, ty: u64, data: &[u8], include_sender: bool) {
+        self.relay_reliable_about(from, ty, data, include_sender, None);
+    }
+
+    /// `relay_reliable` for a message that also names another entrant
+    /// (`about`, a slot: a stun's victim): not to a game that has not been
+    /// told of the sender or of that entrant yet (`Peer::unseen`).
+    fn relay_reliable_about(&mut self, from: SocketAddr, ty: u64, data: &[u8], include_sender: bool, about: Option<usize>) {
+        let sender = self.peers.get(&from).and_then(|p| p.slot);
         for (a, p) in self.peers.iter_mut() {
-            if p.stage == Stage::Joined && (include_sender || *a != from) {
+            if p.stage == Stage::Joined && (include_sender || *a != from) && !p.hides(sender) && !p.hides(about) {
+                p.t.queue_reliable(ty, data);
+            }
+        }
+    }
+
+    /// To everyone who has been told of the entrant in `slot` (its team
+    /// change, its departure).
+    fn reliable_to_those_seeing(&mut self, slot: usize, ty: u64, data: &[u8]) {
+        for p in self.peers.values_mut() {
+            if p.stage == Stage::Joined && !p.hides(Some(slot)) {
                 p.t.queue_reliable(ty, data);
             }
         }
@@ -2859,8 +2925,9 @@ impl Session {
         if team != TEAM_BLUE && team != TEAM_ORANGE {
             return;
         }
+        let sender = self.peers.get(&from).and_then(|p| p.slot);
         for (a, p) in self.peers.iter_mut() {
-            if p.stage == Stage::Joined && *a != from && p.team == team {
+            if p.stage == Stage::Joined && *a != from && p.team == team && !p.hides(sender) {
                 p.t.queue_reliable(ty, data);
             }
         }
@@ -2896,8 +2963,9 @@ impl Session {
             self.body_echo.insert((from, ty, object), (key, data.to_vec(), self.frame));
         }
         let mut queued = false;
+        let sender = self.peers.get(&from).and_then(|p| p.slot);
         for (a, p) in self.peers.iter_mut() {
-            if *a != from && p.stage == Stage::Joined && (!body_state || p.spawned()) {
+            if *a != from && p.stage == Stage::Joined && (!body_state || p.spawned()) && !p.hides(sender) {
                 p.t.queue_relay(ty, key, data);
                 queued = true;
             }
@@ -2992,6 +3060,9 @@ impl Session {
                         let got = (word(0), word(12));
                         if p.rep_waiting.contains(&got) {
                             p.rep_waiting.retain(|w| w.0 != got.0);
+                            if p.rep_waiting.is_empty() && p.loaded_at.is_none() {
+                                p.loaded_at = Some(Instant::now());
+                            }
                         }
                     }
                 }
@@ -3081,7 +3152,9 @@ impl Session {
             }
             STUN if reliable => {
                 self.on_stun(from, d);
-                self.relay_reliable(from, ty, d, false);
+                // `[victim slot u16][gen u16]..`
+                let victim = (d.len() >= 2).then(|| usize::from(u16_at(d, 0)));
+                self.relay_reliable_about(from, ty, d, false, victim);
             }
             ITEM_EQUIPPED if reliable && d.len() == 32 => {
                 let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().expect("8"));
@@ -3159,7 +3232,8 @@ impl Session {
             ACTOR_DESTROY if reliable => debug!(%from, body = %hex_str(d), "client pooled-actor destroy (not relayed)"),
             PLAYER_PUSH if reliable => {
                 self.pushed_by_other(d);
-                self.relay_reliable(from, ty, d, true);
+                let pushed = d.len().checked_sub(4).map(|o| usize::from(u16_at(d, o)));
+                self.relay_reliable_about(from, ty, d, true, pushed);
             }
             EMOTE if reliable => self.relay_reliable(from, ty, d, true),
             SENSOR_PING if reliable => self.relay_team(from, ty, d),
@@ -3323,8 +3397,9 @@ impl Session {
                             self.arena.disc_fill = None;
                             self.note_flight(from, key, &f);
                             let mut pkts = Vec::new();
+                            let sender = Some(usize::from(owner));
                             for (a, p) in self.peers.iter_mut() {
-                                if *a != from && p.stage == Stage::Joined && p.spawned() {
+                                if *a != from && p.stage == Stage::Joined && p.spawned() && !p.hides(sender) {
                                     p.t.mailbox_now(ty, key, &f, &mut pkts);
                                     self.udp_out.extend(pkts.drain(..).map(|d| (*a, d)));
                                 }
@@ -3359,7 +3434,7 @@ impl Session {
                     // which they listen to (F6 blue, F7 orange).
                     for (a, p) in self.peers.iter_mut() {
                         let watching = p.team == TEAM_SPECTATOR || p.team == TEAM_MODERATOR;
-                        if *a != from && p.stage == Stage::Joined && (p.team == team || watching) {
+                        if *a != from && p.stage == Stage::Joined && (p.team == team || watching) && !p.hides(Some(slot as usize)) {
                             p.t.queue_mailbox(ty, key, d);
                         }
                     }
@@ -3615,12 +3690,19 @@ impl Session {
     }
 
     fn owner_state(&self) -> Vec<u8> {
+        self.owner_state_for(&[])
+    }
+
+    /// The owner state for a game not told of the entrants in `unseen` yet
+    /// (`JOIN_ROSTER_MAX`): their slots are empty in it, as before they joined.
+    fn owner_state_for(&self, unseen: &[usize]) -> Vec<u8> {
         let mut by_slot: Vec<serde_json::Value> = Vec::new();
         let god = self.god.as_ref().map(|g| g.slot);
-        let max = self.peers.values().filter(|p| p.stage == Stage::Joined).filter_map(|p| p.slot).chain(god).max();
+        let shown = |p: &&Peer| p.stage == Stage::Joined && !p.slot.is_some_and(|s| unseen.contains(&s));
+        let max = self.peers.values().filter(shown).filter_map(|p| p.slot).chain(god).max();
         if let Some(max) = max {
             by_slot = vec![serde_json::Value::Null; max + 1];
-            for p in self.peers.values().filter(|p| p.stage == Stage::Joined) {
+            for p in self.peers.values().filter(shown) {
                 if let Some(s) = p.slot {
                     // The game spawns a player at their team slot's spawn
                     // point; the level has five per team, so in an 8v8 the
@@ -3673,21 +3755,51 @@ impl Session {
 
     fn send_join_sequence(&mut self, addr: SocketAddr) {
         let setup = self.join_setup_body();
-        let earlier: Vec<Vec<u8>> = self
+        // Those already here: the players before those watching, by slot.
+        // The newcomer's game is told of the first `JOIN_ROSTER_MAX` now and
+        // of the others once it is in the match (`reveal_unseen`): told of
+        // 12 or more as it entered, it crashed (see `JOIN_ROSTER_MAX`).
+        let mut here: Vec<(bool, usize, SocketAddr)> = self
             .peers
             .iter()
             .filter(|(a, p)| **a != addr && p.stage == Stage::Joined)
-            .filter_map(|(_, p)| Self::batched_entrant_state(p))
+            .filter_map(|(a, p)| Some((matches!(p.team, TEAM_SPECTATOR | TEAM_MODERATOR), p.slot?, *a)))
+            .collect();
+        here.sort_unstable();
+        let cap = self.join_roster_max();
+        let unseen: Vec<usize> = here.iter().skip(cap).map(|e| e.1).collect();
+        let earlier: Vec<Vec<u8>> = here
+            .iter()
+            .take(cap)
+            .filter_map(|(_, _, a)| Self::batched_entrant_state(self.peers.get(a)?))
             .chain(self.god.as_ref().map(|g| g.entrant.clone()))
             .collect();
+        // And the games still loading that already know that many are not
+        // told of the newcomer until they are in: a match filling up has
+        // everyone loading at once, each learning of the others as they come.
+        let newcomer = self.peers.get(&addr).and_then(|p| p.slot);
+        let others = here.len();
+        let mut kept_from = 0;
+        if let Some(slot) = newcomer {
+            for (a, q) in self.peers.iter_mut() {
+                if *a != addr && q.stage == Stage::Joined && q.in_match_at.is_none() && others.saturating_sub(1 + q.unseen.len()) >= cap {
+                    q.unseen.push(slot);
+                    kept_from += 1;
+                }
+            }
+        }
         let Some(p) = self.peers.get_mut(&addr) else { return };
         p.stage = Stage::Joined;
+        p.unseen = unseen;
+        p.in_match_at = None;
+        p.reveal_at = None;
+        let later = p.unseen.len();
         let mut accepted = Vec::with_capacity(33);
         accepted.push(1u8);
         accepted.extend_from_slice(&(p.slot.unwrap_or(0) as u64).to_le_bytes());
         accepted.extend_from_slice(&u64::from(p.genidx).to_le_bytes());
         accepted.extend_from_slice(&p.session_raw);
-        let owner = self.owner_state();
+        let owner = self.owner_state_for(&self.peers.get(&addr).map(|p| p.unseen.clone()).unwrap_or_default());
         let mut entries: Vec<(u64, &[u8])> = vec![(JOIN_SETUP, &setup)];
         for e in &earlier {
             entries.push((ENTRANT_STATE, e));
@@ -3711,6 +3823,9 @@ impl Session {
             p.t.trace = tracing::enabled!(tracing::Level::DEBUG);
         }
         info!(%addr, slot, team, players = self.player_count(), "player joined");
+        if later > 0 || kept_from > 0 {
+            info!(%addr, slot, told_of = others - later, later, kept_from, "full match: the rest of the players are introduced once the game is in");
+        }
         if self.close_at.is_some()
             && let Some(ev) = self.return_ev.clone()
         {
@@ -3780,28 +3895,22 @@ impl Session {
         header.extend_from_slice(&ENTRANT_DATA_HEADER);
         let mut to_new = vec![header];
         let mut to_others = Vec::new();
+        // (Not those it is told of later: `introduce` sends theirs.)
+        let unseen = self.peers.get(&addr).map(|p| p.unseen.clone()).unwrap_or_default();
         let earlier: Vec<(usize, Vec<Vec<u8>>)> = self
             .peers
             .iter()
             .filter(|(a, p)| **a != addr && p.stage == Stage::Joined)
             .filter_map(|(_, p)| Some((p.slot?, p.entrant_data.iter().map(|e| e.1.clone()).collect())))
+            .filter(|(s, _)| !unseen.contains(s))
             .collect();
-        let slot_entry = |s: usize, with_value: bool| {
-            let mut b = (s as u64).to_le_bytes().to_vec();
-            b.extend_from_slice(&ENTRANT_DATA_SLOT_KEY.to_le_bytes());
-            if with_value {
-                b.extend_from_slice(&(s as u16).to_le_bytes());
-            }
-            b
-        };
+        let slot_entry = entrant_slot_entry;
         if !earlier.is_empty() {
             to_new.push(slot_entry(slot, false));
             to_others.push(slot_entry(slot, true));
         }
         // Native's server sets the newcomer's `afk` itself, right after.
-        let mut afk = (slot as u64).to_le_bytes().to_vec();
-        afk.extend_from_slice(&ENTRANT_KEY_AFK.to_le_bytes());
-        afk.extend_from_slice(&ENTRANT_AFK_VALUE);
+        let afk = entrant_afk(slot);
         to_new.push(afk.clone());
         to_others.push(afk);
         for (s, data) in earlier {
@@ -4588,8 +4697,9 @@ impl Session {
     /// tac mods or weapon arm (hand swap) after that (2026-11-20 recording),
     /// only their shots.
     fn on_equipment(&mut self, from: SocketAddr, d: &[u8]) {
+        let sender = self.peers.get(&from).and_then(|p| p.slot);
         for (a, p) in self.peers.iter_mut() {
-            if *a != from && p.stage == Stage::Joined && p.spawned() {
+            if *a != from && p.stage == Stage::Joined && p.spawned() && !p.hides(sender) {
                 p.t.queue_reliable(EQUIPMENT, d);
             }
         }
@@ -4609,10 +4719,12 @@ impl Session {
         if first {
             debug!(%from, "spawned: other players' bodies now sent to it");
         }
+        // (Those it has not been told of yet: with their introduction.)
+        let unseen = self.peers.get(&from).map(|p| p.unseen.clone()).unwrap_or_default();
         let others: Vec<Vec<u8>> = self
             .peers
             .iter()
-            .filter(|(a, p)| **a != from && p.stage == Stage::Joined)
+            .filter(|(a, p)| **a != from && p.stage == Stage::Joined && !p.slot.is_some_and(|s| unseen.contains(&s)))
             .filter_map(|(_, p)| p.equipment.clone())
             .collect();
         debug!(%from, players = others.len(), "equipment of the others sent back");
@@ -4719,8 +4831,10 @@ impl Session {
             let mut removed = [0u8; 16];
             removed[..8].copy_from_slice(&(slot as u64).to_le_bytes());
             removed[8..].copy_from_slice(&8u64.to_le_bytes());
-            for a in self.joined() {
-                self.reliable_to(a, ENTRANT_REMOVED, &removed);
+            // (A game never told of them has nobody to remove.)
+            self.reliable_to_those_seeing(slot, ENTRANT_REMOVED, &removed);
+            for q in self.peers.values_mut() {
+                q.unseen.retain(|s| *s != slot);
             }
             self.parked_loadouts.retain(|(a, s)| *a != addr && *s != slot);
             self.roster_dirty = true;
@@ -5040,6 +5154,8 @@ impl Session {
             p.rep_ready = false;
             p.rep_sent = false;
             p.rep_waiting.clear();
+            p.loaded_at = None;
+            p.in_match_at = None;
             p.fight_sent = None;
             p.holds_sent = None;
             p.on_payload = false;
@@ -5073,8 +5189,80 @@ impl Session {
     fn publish_owner_state(&mut self) {
         let owner = self.owner_state();
         for a in self.joined() {
-            self.reliable_to(a, OWNER_STATE, &owner);
+            match self.peers.get(&a).map(|p| p.unseen.clone()).filter(|u| !u.is_empty()) {
+                Some(unseen) => {
+                    let own = self.owner_state_for(&unseen);
+                    self.reliable_to(a, OWNER_STATE, &own);
+                }
+                None => self.reliable_to(a, OWNER_STATE, &owner),
+            }
         }
+    }
+
+    /// The most other entrants a game still loading is told of.
+    fn join_roster_max(&self) -> usize {
+        if self.social { usize::MAX } else { JOIN_ROSTER_MAX.saturating_sub(usize::from(self.god.is_some())) }
+    }
+
+    /// Every server frame: notes whose game is in the match by now, and
+    /// introduces the entrants a game was not told of at its join
+    /// (`JOIN_ROSTER_MAX`), one at a time, once it is.
+    fn reveal_unseen(&mut self) {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for (a, p) in self.peers.iter_mut() {
+            if p.stage != Stage::Joined {
+                continue;
+            }
+            if p.in_match_at.is_none() && p.in_match() {
+                p.in_match_at = Some(now);
+            }
+            if p.unseen.is_empty() {
+                p.reveal_at = None;
+                continue;
+            }
+            let Some(at) = p.in_match_at else { continue };
+            if now >= *p.reveal_at.get_or_insert(at + REVEAL_AFTER_SPAWN) {
+                p.reveal_at = Some(now + REVEAL_EVERY);
+                due.push((*a, p.unseen.remove(0)));
+            }
+        }
+        for (to, slot) in due {
+            self.introduce(to, slot);
+        }
+    }
+
+    /// Tells `to`'s game of the entrant in `slot`, kept from it until now
+    /// (already off its `unseen`): what a game in the match gets when a
+    /// player joins after it, in that order, from what the server kept. The
+    /// entrant's own traffic follows from here on.
+    fn introduce(&mut self, to: SocketAddr, slot: usize) {
+        let Some(h) = self.slot_addr.get(slot).copied().flatten().and_then(|a| self.peers.get(&a)).filter(|h| h.stage == Stage::Joined) else { return };
+        // None: its game has sent no entrant state yet; its first one is
+        // passed on as it comes, now that it is no longer kept back.
+        let state = Self::batched_entrant_state(h);
+        let data: Vec<Vec<u8>> = h.entrant_data.iter().map(|e| e.1.clone()).collect();
+        let (team, loadout, equipment) = (h.team, h.loadout.clone(), h.equipment.clone());
+        let unseen = self.peers.get(&to).map(|p| p.unseen.clone()).unwrap_or_default();
+        let owner = self.owner_state_for(&unseen);
+        let Some(p) = self.peers.get_mut(&to) else { return };
+        p.t.queue_reliable(ENTRANT_DATA, &entrant_slot_entry(slot, true));
+        p.t.queue_reliable(ENTRANT_DATA, &entrant_afk(slot));
+        p.t.queue_reliable(OWNER_STATE, &owner);
+        if let Some(s) = &state {
+            p.t.queue_reliable(ENTRANT_STATE, s);
+        }
+        for d in &data {
+            p.t.queue_reliable(ENTRANT_DATA, d);
+        }
+        p.t.queue_reliable(ENTRANT_TEAM_CHANGED, &team_changed(slot, team, None));
+        if let Some(l) = &loadout {
+            p.t.queue_reliable(LOADOUT_RESPONSE, l);
+        }
+        if p.spawned() && let Some(e) = &equipment {
+            p.t.queue_reliable(EQUIPMENT, e);
+        }
+        debug!(%to, slot, left = p.unseen.len(), "entrant introduced to a game that joined a full match");
     }
 
     /// How evenly the server frames went out since the last call (with the
@@ -5298,7 +5486,9 @@ impl Session {
             }
             p.t.queue_mailbox(SERVER_FRAME, key_server_frame(frame), &sf);
             for (slot, e) in &estimates {
-                p.t.queue_mailbox(USER_PING_EST, key_ping_est(frame, *slot), e);
+                if !p.hides(Some(*slot as usize)) {
+                    p.t.queue_mailbox(USER_PING_EST, key_ping_est(frame, *slot), e);
+                }
             }
             if let Some(b) = &pings {
                 p.t.queue_mailbox(UPDATE_PINGS, KEY_UPDATE_PINGS, b);
@@ -5342,9 +5532,7 @@ impl Session {
             // Native follows JoinComplete with the entrant's team, old 0xffff.
             if let Some((slot, team)) = self.peers.get(&a).and_then(|p| Some((p.slot?, p.team))) {
                 let tc = team_changed(slot, team, None);
-                for b in self.joined() {
-                    self.reliable_to(b, ENTRANT_TEAM_CHANGED, &tc);
-                }
+                self.reliable_to_those_seeing(slot, ENTRANT_TEAM_CHANGED, &tc);
             }
             self.reliable_to(a, msg::SERVER_INFO, &info);
             if let Some(p) = self.peers.get_mut(&a) {
@@ -5372,6 +5560,7 @@ impl Session {
                 }
             }
         }
+        self.reveal_unseen();
         self.replicate();
         if std::mem::take(&mut self.lobby_gear_show_again) {
             self.lobby_gear_show();
@@ -5536,13 +5725,11 @@ impl Session {
             p.team = team;
             p.requested_team = Some(team);
             p.team_changed_at = Some(Instant::now());
-            changed.push(team_changed(slot, team, Some(old)));
+            changed.push((slot, team_changed(slot, team, Some(old))));
         }
         info!(players = changed.len(), "private combat match: teams swap sides");
-        for tc in &changed {
-            for a in self.joined() {
-                self.reliable_to(a, ENTRANT_TEAM_CHANGED, tc);
-            }
+        for (slot, tc) in &changed {
+            self.reliable_to_those_seeing(*slot, ENTRANT_TEAM_CHANGED, tc);
         }
         if !changed.is_empty() {
             self.roster_dirty = true;
@@ -6106,8 +6293,9 @@ impl Session {
         d[8..12].copy_from_slice(&stamp.to_le_bytes());
         d[24] = (d[24] & 0xf0) | (self.arena.disc_resets & 0xf) as u8;
         let (from, key) = (f.from, f.key);
+        let sender = self.peers.get(&from).and_then(|p| p.slot);
         for (addr, p) in self.peers.iter_mut() {
-            if *addr != from && p.stage == Stage::Joined && p.spawned() {
+            if *addr != from && p.stage == Stage::Joined && p.spawned() && !p.hides(sender) {
                 p.t.queue_mailbox(PHYSICS, key, &d);
             }
         }
@@ -6170,8 +6358,9 @@ impl Session {
         d[24] = (d[24] & 0xf0) | (self.arena.disc_resets & 0xf) as u8;
         f.sent_at = Some(Instant::now());
         let (from, key) = (f.from, f.key);
+        let sender = self.peers.get(&from).and_then(|p| p.slot);
         for (addr, p) in self.peers.iter_mut() {
-            if *addr != from && p.stage == Stage::Joined && p.spawned() {
+            if *addr != from && p.stage == Stage::Joined && p.spawned() && !p.hides(sender) {
                 p.t.queue_mailbox(PHYSICS, key, &d);
             }
         }
@@ -6187,8 +6376,9 @@ impl Session {
         if self.arena.frozen.is_some() || self.arena.server_disc {
             return;
         }
+        let sender = self.peers.get(&e.from).and_then(|p| p.slot);
         for (addr, p) in self.peers.iter_mut() {
-            if *addr != e.from && p.stage == Stage::Joined && p.spawned() {
+            if *addr != e.from && p.stage == Stage::Joined && p.spawned() && !p.hides(sender) {
                 p.t.queue_mailbox(PHYSICS, e.key, &e.state);
             }
         }
@@ -6217,8 +6407,9 @@ impl Session {
         let due: Vec<((SocketAddr, u64, u32), (u64, Vec<u8>, u64))> = self.body_echo.iter().filter(|(_, v)| v.2 < frame).map(|(k, v)| (*k, v.clone())).collect();
         for ((from, ty, object), (key, data, _)) in due {
             self.body_echo.remove(&(from, ty, object));
+            let sender = self.peers.get(&from).and_then(|p| p.slot);
             for (addr, p) in self.peers.iter_mut() {
-                if *addr != from && p.stage == Stage::Joined && p.spawned() && p.lossy_until.is_some_and(|t| now < t) {
+                if *addr != from && p.stage == Stage::Joined && p.spawned() && !p.hides(sender) && p.lossy_until.is_some_and(|t| now < t) {
                     p.t.queue_mailbox(ty, key, &data);
                 }
             }
@@ -6399,7 +6590,7 @@ impl Session {
     /// (running totals). These fill the scoreboard.
     fn send_stats(&mut self) {
         let joined = self.joined();
-        let mut msgs: Vec<Vec<u8>> = Vec::new();
+        let mut msgs: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut team = [Stats::default(); 2];
         for p in self.peers.values() {
             let Some(slot) = p.slot else { continue };
@@ -6416,7 +6607,7 @@ impl Session {
             let mut m = ((u32::from(generation) << 16) | slot as u32).to_le_bytes().to_vec();
             m.extend_from_slice(p.stats.to_json(frame_hz()).as_bytes());
             m.push(0);
-            msgs.push(m);
+            msgs.push((slot, m));
         }
         let mut team_msgs = Vec::new();
         for (i, t) in team.iter().enumerate() {
@@ -6435,11 +6626,12 @@ impl Session {
             }
             team_msgs.push(m);
         }
-        if let Some(m) = msgs.first() {
+        if let Some((_, m)) = msgs.first() {
             debug!(players = msgs.len(), to = joined.len(), first = %String::from_utf8_lossy(&m[4..]), "stat update");
         }
         for a in &joined {
-            for m in &msgs {
+            let unseen = self.peers.get(a).map(|p| p.unseen.clone()).unwrap_or_default();
+            for (_, m) in msgs.iter().filter(|(s, _)| !unseen.contains(s)) {
                 self.reliable_to(*a, STAT_UPDATE, m);
             }
             for m in &team_msgs {
@@ -7864,9 +8056,7 @@ impl Session {
         p.requested_team = Some(want);
         p.team_changed_at = Some(Instant::now());
         let tc = team_changed(slot, want, Some(old));
-        for a in self.joined() {
-            self.reliable_to(a, ENTRANT_TEAM_CHANGED, &tc);
-        }
+        self.reliable_to_those_seeing(slot, ENTRANT_TEAM_CHANGED, &tc);
         self.roster_dirty = true;
     }
 
@@ -7922,6 +8112,25 @@ fn disc_spawn_pos(spawn: u8) -> (i32, i32, i32) {
         0 => (0, 4536, -27_500),
         _ => (0, 0, 0),
     }
+}
+
+/// An entrant's slot entry in the lobby data (`SNSLobbyEntrantDatav2`), as
+/// the others get it (with its value) or the entrant itself (without).
+fn entrant_slot_entry(slot: usize, with_value: bool) -> Vec<u8> {
+    let mut b = (slot as u64).to_le_bytes().to_vec();
+    b.extend_from_slice(&ENTRANT_DATA_SLOT_KEY.to_le_bytes());
+    if with_value {
+        b.extend_from_slice(&(slot as u16).to_le_bytes());
+    }
+    b
+}
+
+/// The `afk` entry native's server sets for an entrant as it joins.
+fn entrant_afk(slot: usize) -> Vec<u8> {
+    let mut b = (slot as u64).to_le_bytes().to_vec();
+    b.extend_from_slice(&ENTRANT_KEY_AFK.to_le_bytes());
+    b.extend_from_slice(&ENTRANT_AFK_VALUE);
+    b
 }
 
 /// `SNSLobbyEntrantTeamChanged`: `[slot u64][new u16][old u16][u32 0]`.
@@ -8869,6 +9078,187 @@ mod server_mute_tests {
         let v: serde_json::Value = serde_json::from_slice(&st[1..st.len() - 1]).unwrap();
         assert_eq!(v["user"][0]["team"], TEAM_ORANGE);
         assert_eq!(v["user"][0]["teamslot"], 1);
+    }
+
+    /// The entries of a `SBroadcasterReliableBatchEvent`.
+    fn batch_entries(d: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        let (mut out, mut i) = (Vec::new(), 1);
+        while i + 12 <= d.len() {
+            let ty = u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
+            let len = u32::from_le_bytes(d[i + 8..i + 12].try_into().unwrap()) as usize;
+            out.push((ty, d[i + 12..i + 12 + len].to_vec()));
+            i += 12 + len;
+        }
+        out
+    }
+
+    /// An arena match of `teams` (slot, team), everyone's game in the match
+    /// and with an entrant state, gear and a loadout of its own.
+    fn arena_in_match(teams: &[(u8, u8)]) -> (Session, Vec<SocketAddr>) {
+        let (mut s, addrs) = arena_with(teams);
+        for a in &addrs {
+            let p = s.peers.get_mut(a).unwrap();
+            let slot = p.slot.unwrap();
+            let mut h = vec![0u8; ENTRANT_HEADER];
+            h[0x62..0x64].copy_from_slice(&(slot as u16).to_le_bytes());
+            let mut state = h.clone();
+            state.extend_from_slice(b"{}\0");
+            p.entrant_header = Some(h);
+            p.entrant_latest = Some(state);
+            p.equipment = Some(vec![slot as u8; 56]);
+            p.loadout = Some(vec![slot as u8; 452]);
+            p.in_match_at = Some(Instant::now());
+        }
+        (s, addrs)
+    }
+
+    /// A newcomer in `slot`, accepted by the backend: its join sequence.
+    fn join_in(s: &mut Session, slot: usize, team: u8) -> SocketAddr {
+        let a: SocketAddr = format!("10.0.2.{}:1", slot + 1).parse().unwrap();
+        let mut p = joined_peer(Uuid::from_u128(500 + slot as u128));
+        p.stage = Stage::AwaitingAccept;
+        p.slot = Some(slot);
+        p.team = team;
+        s.slot_addr[slot] = Some(a);
+        s.peers.insert(a, p);
+        s.send_join_sequence(a);
+        a
+    }
+
+    fn sent(s: &Session, to: SocketAddr, ty: u64) -> Vec<Vec<u8>> {
+        s.peers[&to].t.queued_reliable.iter().filter(|m| m.0 == ty).map(|m| m.1.clone()).collect()
+    }
+
+    fn owner_users(owner: &[u8]) -> serde_json::Value {
+        serde_json::from_slice::<serde_json::Value>(&owner[1..owner.len() - 1]).unwrap()["user"].clone()
+    }
+
+    /// 8v8 (client logs, 2026-12-18): a game told of 12 or more entrants as
+    /// it entered the match crashed in its first frame there. A newcomer's
+    /// game is told of nine (the players before those watching); nothing
+    /// from or about the others reaches it until it is in the match, and
+    /// then they are introduced one at a time, as players joining after it.
+    #[test]
+    fn a_joiner_of_a_full_match_meets_nine_players_then_the_rest_one_by_one() {
+        let mut teams: Vec<(u8, u8)> = (0..12u8).map(|i| (i, if i % 2 == 0 { TEAM_BLUE } else { TEAM_ORANGE })).collect();
+        teams[3].1 = TEAM_SPECTATOR;
+        teams[7].1 = TEAM_SPECTATOR;
+        let (mut s, a) = arena_in_match(&teams);
+        let j = join_in(&mut s, 12, TEAM_BLUE);
+        assert_eq!(s.peers[&j].unseen, vec![11, 3, 7], "the tenth player and those watching come later");
+        let batch = batch_entries(&sent(&s, j, RELIABLE_BATCH)[0]);
+        let states: Vec<u16> = batch.iter().filter(|e| e.0 == ENTRANT_STATE).map(|e| u16_at(&e.1, 0x62)).collect();
+        assert_eq!(states.len(), JOIN_ROSTER_MAX);
+        assert!(!states.contains(&11) && !states.contains(&3) && !states.contains(&7));
+        let users = owner_users(&batch.iter().find(|e| e.0 == OWNER_STATE).unwrap().1);
+        assert!(users[11].is_null() && users[3].is_null() && users[7].is_null(), "their slots are empty for it");
+        assert!(!users[10].is_null() && !users[12].is_null());
+        let about = |s: &Session, slot: u64| sent(s, j, ENTRANT_DATA).iter().any(|d| d[..8] == slot.to_le_bytes());
+        assert!(about(&s, 10) && !about(&s, 11) && !about(&s, 3));
+        // The others in the match are told of the newcomer as always.
+        assert!(sent(&s, a[11], ENTRANT_DATA).iter().any(|d| d[..8] == 12u64.to_le_bytes()));
+
+        // Nothing from or about someone it has not met.
+        s.peers.get_mut(&j).unwrap().t.queued_reliable.clear();
+        s.relay_reliable(a[11], EMOTE, &[1; 8], true);
+        s.relay_mailbox(a[11], VOIP, 5, &[0; 16]);
+        s.on_equipment(a[11], &[99; 56]);
+        s.move_team(a[3], 3, TEAM_SPECTATOR, TEAM_ORANGE);
+        let mut stun = [0u8; 8];
+        stun[0] = 11;
+        s.relay_reliable_about(a[0], STUN, &stun, false, Some(11));
+        s.publish_owner_state();
+        assert!(sent(&s, j, EMOTE).is_empty() && sent(&s, j, STUN).is_empty() && sent(&s, j, ENTRANT_TEAM_CHANGED).is_empty());
+        assert!(s.peers[&j].t.queued_mailbox.is_empty());
+        assert!(owner_users(&sent(&s, j, OWNER_STATE)[0])[11].is_null());
+        assert!(!owner_users(&sent(&s, a[0], OWNER_STATE).last().unwrap())[11].is_null(), "everyone else sees them");
+        // From those it has met, as always.
+        s.relay_reliable(a[0], EMOTE, &[2; 8], true);
+        s.relay_mailbox(a[0], VOIP, 5, &[0; 16]);
+        assert_eq!(sent(&s, j, EMOTE).len(), 1);
+        assert_eq!(s.peers[&j].t.queued_mailbox.len(), 1);
+        // One of them leaves unmet: nobody for its game to remove.
+        s.drop_peer(a[7], None);
+        assert!(sent(&s, j, ENTRANT_REMOVED).is_empty());
+        assert!(!sent(&s, a[0], ENTRANT_REMOVED).is_empty());
+        assert_eq!(s.peers[&j].unseen, vec![11, 3]);
+
+        // Still loading: nobody is introduced.
+        s.peers.get_mut(&j).unwrap().t.queued_reliable.clear();
+        s.reveal_unseen();
+        assert_eq!(s.peers[&j].unseen.len(), 2);
+        // Spawned: its own gear answer leaves the unmet out too.
+        s.on_equipment(j, &[5; 56]);
+        assert!(!sent(&s, j, EQUIPMENT).contains(&vec![99; 56]));
+        assert!(sent(&s, j, EQUIPMENT).contains(&vec![10; 56]));
+        s.reveal_unseen();
+        assert_eq!(s.peers[&j].unseen.len(), 2, "not in its first frames in the level");
+        s.peers.get_mut(&j).unwrap().t.queued_reliable.clear();
+        s.peers.get_mut(&j).unwrap().reveal_at = Some(Instant::now());
+        s.reveal_unseen();
+        assert_eq!(s.peers[&j].unseen, vec![3], "one at a time");
+        let rel: Vec<u64> = s.peers[&j].t.queued_reliable.iter().map(|m| m.0).collect();
+        assert_eq!(rel, vec![ENTRANT_DATA, ENTRANT_DATA, OWNER_STATE, ENTRANT_STATE, ENTRANT_TEAM_CHANGED, LOADOUT_RESPONSE, EQUIPMENT]);
+        assert_eq!(u16_at(&sent(&s, j, ENTRANT_STATE)[0], 0x62), 11);
+        assert_eq!(sent(&s, j, ENTRANT_TEAM_CHANGED)[0], team_changed(11, TEAM_ORANGE, None).to_vec());
+        assert_eq!(sent(&s, j, EQUIPMENT)[0], vec![99; 56]);
+        let users = owner_users(&sent(&s, j, OWNER_STATE)[0]);
+        assert!(!users[11].is_null() && users[3].is_null());
+        s.reveal_unseen();
+        assert_eq!(s.peers[&j].unseen, vec![3], "the next one waits its turn");
+        s.peers.get_mut(&j).unwrap().reveal_at = Some(Instant::now());
+        s.reveal_unseen();
+        assert!(s.peers[&j].unseen.is_empty());
+        assert_eq!(sent(&s, j, ENTRANT_TEAM_CHANGED).last().unwrap(), &team_changed(3, TEAM_ORANGE, None).to_vec(), "on the team they are on now");
+        // Met: their traffic reaches it from here on.
+        s.relay_reliable(a[11], EMOTE, &[3; 8], true);
+        assert!(sent(&s, j, EMOTE).contains(&vec![3; 8]));
+    }
+
+    /// A match filling up: all sixteen games load at once, each learning of
+    /// the others as they join. None knows more than nine when it enters;
+    /// each meets the rest once it is in.
+    #[test]
+    fn games_loading_together_each_know_nine_others_at_most() {
+        let (mut s, _) = arena_with(&[]);
+        let all: Vec<SocketAddr> = (0..MAX_SLOTS).map(|i| join_in(&mut s, i, if i % 2 == 0 { TEAM_BLUE } else { TEAM_ORANGE })).collect();
+        for a in &all {
+            let p = &s.peers[a];
+            assert_eq!(MAX_SLOTS - 1 - p.unseen.len(), JOIN_ROSTER_MAX, "slot {:?}", p.slot);
+            assert!(!p.hides(p.slot));
+        }
+        // A game in the match is told of the next joiner at once: there, one
+        // more entrant is no trouble. One still loading that knows nine is not.
+        s.on_equipment(all[0], &[1; 56]);
+        s.reveal_unseen();
+        s.drop_peer(all[15], None);
+        let again = join_in(&mut s, 15, TEAM_ORANGE);
+        assert!(!s.peers[&all[0]].hides(Some(15)));
+        assert!(s.peers[&all[1]].hides(Some(15)), "still loading, and knows nine");
+        assert_eq!(s.peers[&again].unseen.len(), MAX_SLOTS - 1 - JOIN_ROSTER_MAX);
+        for a in all.iter().take(15).chain([&again]) {
+            s.on_equipment(*a, &[1; 56]);
+        }
+        for _ in 0..MAX_SLOTS {
+            for p in s.peers.values_mut() {
+                p.reveal_at = Some(Instant::now());
+            }
+            s.reveal_unseen();
+        }
+        for p in s.peers.values() {
+            assert!(p.unseen.is_empty(), "slot {:?} met everyone", p.slot);
+            let met = p.t.queued_reliable.iter().filter(|m| m.0 == ENTRANT_TEAM_CHANGED).count();
+            // (One fewer for the first: its last one left before they met.)
+            assert!(met >= MAX_SLOTS - 2 - JOIN_ROSTER_MAX, "slot {:?}", p.slot);
+        }
+    }
+
+    /// The social lobby is as it was: a newcomer is told of everyone.
+    #[test]
+    fn a_lobby_joiner_is_told_of_everyone() {
+        let mut s = Session::new(SessionInfo { lobby: Uuid::nil(), mode: 0, level: msg::LEVEL_SOCIAL }, 1);
+        let all: Vec<SocketAddr> = (0..MAX_SLOTS).map(|i| join_in(&mut s, i, TEAM_SOCIAL)).collect();
+        assert!(all.iter().all(|a| s.peers[a].unseen.is_empty()));
     }
 
     /// A private match: a joiner asking for a full team (5) plays on the
