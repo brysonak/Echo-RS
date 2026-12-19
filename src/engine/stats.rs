@@ -171,18 +171,32 @@ pub const GOAL_SELF: u16 = 10;
 /// Goal plane depth and ring radius, as the goal detector uses them.
 pub const GOAL_DEPTH: i32 = 36_000;
 pub const GOAL_RADIUS: i32 = 1_400;
-/// A throw released at least this far from the goal it scores in is worth 3.
-/// Native's one recorded 3-pointer was thrown from 8.86 m and its 2-pointer
-/// from 0.53 m; the true line is unrecorded, so this is an estimate.
-pub const THREE_POINT_MM: f32 = 7_000.0;
-/// From this far out a goal is in zone 2 (the host's pick, 2026-12-05).
-/// Native's zones are three spheres around each goal from the level's data
-/// (echovr.exe 0x140911220: inside the first is zone 0, the second zone 1,
-/// else zone 2); their sizes are unrecorded.
+/// The arena's scoring zones (`mpl_arena_a`'s `SR15FlagBaseCD` records,
+/// resource 8b5329ab0ac01796; the game's test is `ClassifyScoreZone`,
+/// echovr.exe 0x140911220, where the throw's release point is tested):
+/// zone 0 is a sphere of 8 m around a point 0.67 m behind each goal's
+/// middle, zone 1 one of 250 m (the rest of the arena), zone 2 none.
+/// Ours measured 7 m from where the disc crossed into the goal, so the
+/// 3-point line was not where the game draws it (VM 2026-12-19).
+/// By scoring team: blue scores in the goal at +z, orange at -z.
+pub const ZONE_CENTRE_MM: [[f32; 3]; 2] = [[0.0, 0.0, 36_708.0], [0.0, 44.0, -36_737.0]];
+/// Zone 0's radius: inside it a goal is worth zone 0's points (2).
+pub const THREE_POINT_MM: f32 = 8_000.0;
+/// From this far out a goal is in zone 2 (the host's pick, 2026-12-05;
+/// native has no zone 2 in the arena).
 pub const ZONE_2_MM: f32 = 55_000.0;
 
-/// The scoring zone of a goal thrown from `distance_m` away: 0 inside
-/// `THREE_POINT_MM`, 2 from `ZONE_2_MM`, else 1.
+/// How far a throw released at `start` was from the zones' centre of the
+/// goal `scoring_team` scores in (metres): what `zone_of` takes.
+pub fn zone_distance(start: [i32; 3], scoring_team: u8) -> f32 {
+    let c = ZONE_CENTRE_MM[usize::from(scoring_team.min(1))];
+    let d = [start[0] as f32 - c[0], start[1] as f32 - c[1], start[2] as f32 - c[2]];
+    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / 1000.0
+}
+
+/// The scoring zone of a goal thrown from `distance_m` from its goal's zone
+/// centre (`zone_distance`): 0 inside `THREE_POINT_MM`, 2 from `ZONE_2_MM`,
+/// else 1.
 pub fn zone_of(distance_m: f32) -> usize {
     let mm = distance_m * 1000.0;
     if mm >= ZONE_2_MM {
@@ -611,20 +625,20 @@ impl DiscTracker {
 
     /// A goal by the current owner, crossing at `at`, for `scoring_team`.
     /// Credits the scorer's stats and returns what the score messages carry.
-    /// How far out a goal crossing at `at` for `scoring_team` was thrown
-    /// from (metres): what `goal` would measure. 0 for a slam dunk; `None`
-    /// for an own goal (no shot of the scoring team's).
-    pub fn shot_distance(&self, at: [i32; 3], scoring_team: u8) -> Option<f32> {
+    /// How far out a goal for `scoring_team` was thrown from, as the zones
+    /// measure it (`zone_distance`, metres). 0 for a slam dunk; `None` for an
+    /// own goal (no shot of the scoring team's).
+    pub fn shot_distance(&self, _at: [i32; 3], scoring_team: u8) -> Option<f32> {
         let (scorer, team) = self.owner?;
         if self.bumper(scoring_team)
             && let Some((_, _, start)) = self.bumped
         {
-            return Some(len(sub(at, start)) / 1000.0);
+            return Some(zone_distance(start, scoring_team));
         }
         if team != scoring_team {
             return None;
         }
-        Some(self.flight.filter(|f| f.thrower == scorer).map_or(0.0, |f| len(sub(at, f.start)) / 1000.0))
+        Some(self.flight.filter(|f| f.thrower == scorer).map_or(0.0, |f| zone_distance(f.start, scoring_team)))
     }
 
     pub fn goal(&mut self, t_us: u64, at: [i32; 3], scoring_team: u8, sc: &super::balance::Scoring) -> GoalInfo {
@@ -641,9 +655,9 @@ impl DiscTracker {
             // goal, measured from the throw's release.
             info.speed = speed;
             info.distance = len(sub(at, start)) / 1000.0;
-            let zone = zone_of(info.distance);
-            let long = zone > 0;
-            info.points = pts(info.distance);
+            let zd = zone_distance(start, scoring_team);
+            let long = zone_of(zd) > 0;
+            info.points = pts(zd);
             info.goal_type = if long { GOAL_LONG_BUMPER_SHOT } else { GOAL_BUMPER_SHOT };
             info.scorer = Some(thrower);
             self.credits.push((thrower, Stat::ShotsOnGoal));
@@ -660,9 +674,9 @@ impl DiscTracker {
         if let Some(f) = self.flight.filter(|f| f.thrower == scorer) {
             info.speed = speed;
             info.distance = len(sub(at, f.start)) / 1000.0;
-            let zone = zone_of(info.distance);
-            let long = zone > 0;
-            info.points = pts(info.distance);
+            let zd = zone_distance(f.start, scoring_team);
+            let long = zone_of(zd) > 0;
+            info.points = pts(zd);
             // Native's list: slam dunk, inside, long, bounce, long bounce,
             // headbutt, long headbutt (bumper shots need the level: not told apart).
             info.goal_type = match (f.hit, f.bounced, long) {
@@ -823,12 +837,12 @@ mod tests {
         assert_eq!(t.credits.iter().filter(|c| c.1 == Stat::ShotsOnGoal).count(), 1);
     }
 
-    /// Zones: under 7 m, 7 m to 55 m, 55 m and beyond.
+    /// Zones: under 8 m, 8 m to 55 m, 55 m and beyond.
     #[test]
     fn zones_by_distance() {
         assert_eq!(zone_of(0.5), 0);
-        assert_eq!(zone_of(6.99), 0);
-        assert_eq!(zone_of(7.0), 1);
+        assert_eq!(zone_of(7.99), 0);
+        assert_eq!(zone_of(8.0), 1);
         assert_eq!(zone_of(54.9), 1);
         assert_eq!(zone_of(55.0), 2);
         assert_eq!(zone_of(70.0), 2);
@@ -843,6 +857,20 @@ mod tests {
         let g = t.goal(ts, [0, 0, 36_000], 0, &super::super::balance::Scoring::default());
         assert!(g.distance >= 55.0, "{g:?}");
         assert_eq!((g.points, g.goal_type), (crate::engine::msg::arena_public().zone_points[2], GOAL_LONG_SHOT), "{g:?}");
+    }
+
+    /// The arena's own sphere (8 m around a point 0.67 m behind the goal):
+    /// released 7.5 m out from the goal's mouth is 8.2 m from it, a 3; one
+    /// released 7.5 m out but well off to the side of the orange goal too;
+    /// 7 m straight out from the mouth is 7.7 m from it, a 2 (ours had 7
+    /// m from the mouth as the line).
+    #[test]
+    fn zones_are_the_arena_s_spheres() {
+        assert!((zone_distance([0, 0, 36_000 - 7_500], 0) - 8.208).abs() < 0.01);
+        assert_eq!(zone_of(zone_distance([0, 0, 36_000 - 7_500], 0)), 1);
+        assert_eq!(zone_of(zone_distance([0, 0, 36_000 - 7_000], 0)), 0);
+        assert_eq!(zone_of(zone_distance([0, 44, -36_000 + 7_000], 1)), 0, "orange's goal at -z");
+        assert_eq!(zone_of(zone_distance([0, 0, 36_000 - 7_000], 1)), 2, "orange's zone is around the other goal");
     }
 
     #[test]

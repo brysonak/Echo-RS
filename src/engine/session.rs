@@ -962,6 +962,12 @@ fn round_secs() -> f32 {
 const ROUND_OVER_SECS: f32 = 10.0;
 
 struct Arena {
+    /// A public match's values with its own `game-balance` changes on top
+    /// (`mp_arena_rules`, this server's scoring keys too); None: the
+    /// server's. Ours sent the changes to the games but scored, timed and
+    /// ran the mercy rule from the server's alone (a 4-point long shot
+    /// stayed 3, VM 2026-12-19).
+    own_public: Option<super::balance::ArenaPublic>,
     phase: Phase,
     state: u64,
     blue: u32,
@@ -1109,10 +1115,16 @@ struct Arena {
 }
 
 impl Arena {
+    /// The public values this match follows (see `own_public`).
+    fn public(&self) -> super::balance::ArenaPublic {
+        self.own_public.unwrap_or_else(super::msg::arena_public)
+    }
+
     fn new(min_per_team: usize, private: bool) -> Self {
         let rules = if private { super::msg::arena_private_rules() } else { Rules::default() };
         let clock = if private { rules.round_secs() } else { round_secs() };
         let mut a = Self {
+            own_public: None,
             phase: Phase::Waiting,
             state: ST_PRE_MATCH,
             blue: 0,
@@ -1559,12 +1571,12 @@ impl Arena {
         }
         self.at(f + 4, ev(EV_LIGHT_WHITE, MOD_DISC_FX, FILTER_ALL));
         self.at(f + 4, ev(EV_FX_WHITE, MOD_DISC_FX, FILTER_ALL));
-        self.at(f, Act::Countdown(pre_match_secs()));
+        self.at(f, Act::Countdown(self.public().pre_match_secs));
         // When the pre-match count hits 0 (recorded native game): the
         // pre-match-done state with the round-start events, the tunnel doors
         // open, the graph walks round_start into a 4.5 s count, then
         // pre_launch runs the 15 s count in the tubes.
-        let r = f + (pre_match_secs() as u64) * frame_hz();
+        let r = f + (self.public().pre_match_secs as u64) * frame_hz();
         self.at(r, Act::Phase(Phase::Launch));
         self.at(r, Act::State(ST_PRE_MATCH_DONE));
         self.at(r, ev(EV_DISABLE_LOCAL_DISC, MOD_MATCH, FILTER_ALL));
@@ -1589,7 +1601,7 @@ impl Arena {
         let ev = |s, m, fl| Act::Event(s, m, fl);
         self.at(l, Act::Phase(Phase::Launch));
         self.at(l, Act::State(ST_ROUND_START));
-        let secs = if self.private { self.rules.catapult_secs() } else { launch_secs() };
+        let secs = if self.private { self.rules.catapult_secs() } else { self.public().launch_secs };
         self.at(l, Act::Countdown(secs));
         self.at(l, Act::LaunchFx(Some(fx)));
         // Count over: scoring on, launch gates open, main loop, play.
@@ -1670,7 +1682,7 @@ impl Arena {
     /// After a goal: the score celebration before the team-room walk. In a
     /// private match it is the respawn time rule.
     fn celebration_secs(&self) -> f32 {
-        if self.private { self.rules.respawn_secs().max(1.0) } else { launch_secs() }
+        if self.private { self.rules.respawn_secs().max(1.0) } else { self.public().launch_secs }
     }
 
     /// The round counter var (the HUD shows it + 1): the rounds played.
@@ -1707,7 +1719,7 @@ impl Arena {
     /// pre_sudden_death or draw the second time. The overtime round var
     /// is 1, 2, ... from sudden_death_new_round_enter, 0 again after.
     fn start_sudden_death(&mut self, f: u64) {
-        let rules = super::msg::arena_public();
+        let rules = self.public();
         let ev = |s| Act::Event(s, MOD_MATCH, FILTER_ALL);
         let say = |s| Act::Event(s, MOD_ANNOUNCER, FILTER_ALL_ALT);
         self.schedule.clear();
@@ -3511,7 +3523,7 @@ impl Session {
         self.arena_level
             && !before
             && self.arena.phase != Phase::Over
-            && if self.arena.private { self.arena.rules.team_only_voice() } else { super::msg::arena_public().team_voice }
+            && if self.arena.private { self.arena.rules.team_only_voice() } else { self.arena.public().team_voice }
     }
 
     /// The team a speaker's voice is kept to (None: everyone hears it).
@@ -4289,7 +4301,7 @@ impl Session {
     /// ago (at most `goalie_ping_window`): the defender could not have seen
     /// that grab yet when they made theirs.
     fn goalie_wins(&self, from: SocketAddr, owner: u32) -> bool {
-        let on = if self.arena.private { self.arena.rules.goalie_ping_advantage() } else { msg::arena_public().goalie_advantage };
+        let on = if self.arena.private { self.arena.rules.goalie_ping_advantage() } else { self.arena.public().goalie_advantage };
         if !on || owner == u32::MAX {
             return false;
         }
@@ -4307,7 +4319,7 @@ impl Session {
         if toward_own < super::stats::GOAL_DEPTH - GOALIE_ZONE_MM {
             return false;
         }
-        let window_us = (msg::arena_public().goalie_window_ms.max(0.0) * 1000.0) as u128;
+        let window_us = (self.arena.public().goalie_window_ms.max(0.0) * 1000.0) as u128;
         let rtt_us = me.rtt_us().map_or(0, u128::from);
         self.arena.granted_at.elapsed().as_micros() < rtt_us.min(window_us)
     }
@@ -4544,7 +4556,7 @@ impl Session {
         let scoring_team = if blue_scored { TEAM_BLUE } else { TEAM_ORANGE };
         let own_goal = (owner_team == TEAM_BLUE) != blue_scored && !self.arena.tracker.bumper(scoring_team);
         // Own goals: public matches follow mp_arena_rules (stock: never), private ones the RULES screen.
-        let self_goals = if self.arena.private { self.arena.rules.self_goaling() } else { super::msg::arena_public().self_goals };
+        let self_goals = if self.arena.private { self.arena.rules.self_goaling() } else { self.arena.public().self_goals };
         if own_goal && !self_goals {
             info!(slot = owner, private = self.arena.private, "own goal with self goaling off: not counted");
             return;
@@ -4552,7 +4564,7 @@ impl Session {
         // This server's scoring rules: a goal from a zone that doesn't count
         // goes on through, as an own goal does with self goaling off.
         #[allow(unused_mut)]
-        let mut scoring = super::msg::arena_public().scoring(self.arena.private);
+        let mut scoring = self.arena.public().scoring(self.arena.private);
         #[cfg(test)]
         if let Some(sc) = self.scoring_for_test {
             scoring = sc;
@@ -4655,7 +4667,7 @@ impl Session {
         // (private: the rule; public: always 12), ends the round once the
         // celebration has played. Public has one round, so that ends the match.
         {
-            let margin = if self.arena.private { self.arena.rules.mercy_margin() } else { Some(public_mercy_margin()) };
+            let margin = if self.arena.private { self.arena.rules.mercy_margin() } else { Some(self.arena.public().mercy_margin) };
             let mercy = margin.filter(|&m| self.arena.blue.abs_diff(self.arena.red) >= m);
             if mercy.is_some() && !self.arena.overtime {
                 // Mercy ends the match at once: the score events of this
@@ -6165,7 +6177,7 @@ impl Session {
                 // replicated.
                 let f = f + 1;
                 let a = &mut self.arena;
-                if !a.private && a.blue == a.red && super::msg::arena_public().sudden_death {
+                if !a.private && a.blue == a.red && a.public().sudden_death {
                     let again = a.overtime;
                     a.start_sudden_death(f);
                     info!(score = a.blue, again, "time up, tied: sudden death");
@@ -6193,7 +6205,7 @@ impl Session {
                 self.arena.schedule.clear();
                 self.arena.phase = Phase::Waiting;
                 self.arena.state = ST_PRE_MATCH;
-                self.arena.countdown = pre_match_secs();
+                self.arena.countdown = self.arena.public().pre_match_secs;
                 self.arena.countdown_running = false;
                 info!("a team emptied before launch: waiting again");
             }
@@ -7713,6 +7725,7 @@ impl Session {
 
     pub fn host_balance(&mut self, changes: serde_json::Map<String, serde_json::Value>) -> usize {
         self.own_balance = changes;
+        self.arena.own_public = super::balance::arena_for_match(&self.own_balance);
         let send: Vec<SocketAddr> = self.joined().into_iter().filter(|a| !self.balance_wait.contains_key(a)).collect();
         for &a in &send {
             self.send_balance(a);
@@ -7728,6 +7741,7 @@ impl Session {
     /// keep what the players chose.
     fn rules_changed(&mut self) {
         self.rules_gen = super::balance::generation();
+        self.arena.own_public = super::balance::arena_for_match(&self.own_balance);
         let joined = self.joined();
         let waiting: Vec<SocketAddr> = joined.iter().copied().filter(|a| self.balance_wait.contains_key(a)).collect();
         for a in joined {

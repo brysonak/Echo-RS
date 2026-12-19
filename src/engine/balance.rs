@@ -242,6 +242,23 @@ fn merge(into: &mut Value, from: &Value, path: &str, skipped: &mut Vec<String>) 
     }
 }
 
+/// A public arena match's values with its own changes (`game-balance`'s
+/// `mp_arena_rules`, this server's own keys among them) on top of the
+/// server's; None when it changes none of them.
+pub fn arena_for_match(changes: &Map<String, Value>) -> Option<ArenaPublic> {
+    let own = changes.get("mp_arena_rules")?.as_object()?;
+    let all = super::msg::blocks();
+    let block = all.balance.iter().find(|(l, _)| *l == super::msg::LEVEL_ARENA).map(|(_, b)| b)?;
+    let mut rules = document(block, "mp_arena_rules")?;
+    let mut server = server_arena();
+    let (theirs, ours): (Map<String, Value>, Map<String, Value>) = own.iter().map(|(k, v)| (k.clone(), v.clone())).partition(|(k, _)| !SERVER_ARENA_KEYS.contains(&k.as_str()));
+    merge(&mut rules, &Value::Object(theirs), "mp_arena_rules", &mut Vec::new());
+    if let Value::Object(m) = &mut server {
+        m.extend(ours);
+    }
+    Some(ArenaPublic::from_rules_with(&rules, &server))
+}
+
 /// `body` (a block as clients get it) with one match's own changes on top
 /// (`game-balance`): only a merge, nothing swapped or forced.
 pub fn overlay(body: &[u8], changes: &Map<String, Value>) -> Result<Vec<u8>> {
@@ -255,6 +272,8 @@ pub fn overlay(body: &[u8], changes: &Map<String, Value>) -> Result<Vec<u8>> {
         let mut doc: Value = serde_json::from_slice(bytes).with_context(|| format!("balance document {key}"))?;
         let mut skipped = Vec::new();
         merge(&mut doc, partial, key, &mut skipped);
+        // This server's own scoring keys: the match reads them, not the game.
+        skipped.retain(|k| !SERVER_ARENA_KEYS.iter().any(|s| *k == format!("mp_arena_rules.{s}")));
         if !skipped.is_empty() {
             warn!(settings = ?skipped, "match balance settings the game does not have; ignored");
         }
@@ -456,6 +475,11 @@ impl Default for ArenaPublic {
 
 impl ArenaPublic {
     pub fn from_rules(r: &Value) -> Self {
+        Self::from_rules_with(r, &server_arena())
+    }
+
+    /// As `from_rules`, with this server's own arena values `server`.
+    pub fn from_rules_with(r: &Value, server: &Value) -> Self {
         let d = Self::default();
         let f = |v: &Value, k: &str, def: f32, lo: f32| v.get(k).and_then(Value::as_f64).map_or(def, |x| (x as f32).max(lo));
         let rr = r.get("round_rules").cloned().unwrap_or_default();
@@ -476,7 +500,7 @@ impl ArenaPublic {
             scoring_public: Scoring::default(),
             scoring_private: Scoring::default(),
         }
-        .with_scoring(&server_arena())
+        .with_scoring(server)
     }
 
     /// This server's scoring rules from its own arena values (`server`).
@@ -504,6 +528,21 @@ impl ArenaPublic {
 mod tests {
     use super::*;
 
+    /// A public match's own changes reach its scoring (VM 2026-12-19: a
+    /// long shot set to 4 for one match stayed 3), this server's keys too.
+    #[test]
+    fn a_match_s_own_arena_changes_reach_its_scoring() {
+        let mut own = Map::new();
+        own.insert("mp_arena_rules".into(), serde_json::json!({"zone_2_point_value": 4, "two_point_goals_public": false, "mercy_win_point_spread": 20}));
+        let a = arena_for_match(&own).expect("changes");
+        let sc = a.scoring(false);
+        assert_eq!(sc.zone_points[2], 4);
+        assert_eq!(sc.points(56.0), Some(4), "a 55 m+ shot");
+        assert!(!sc.two_pointers);
+        assert_eq!(a.mercy_margin, 20);
+        assert!(arena_for_match(&Map::new()).is_none());
+    }
+
     /// A close zone worth 1 and 2-pointers off: dunks and shots from within
     /// 2 m score 1, other zone 0 goals don't count, long shots are as before.
     #[test]
@@ -516,8 +555,8 @@ mod tests {
         assert_eq!(public.points(0.0), Some(1), "a slam dunk");
         assert_eq!(public.points(1.9), Some(1));
         assert_eq!(public.points(2.0), None, "a 2-pointer: passes through");
-        assert_eq!(public.points(6.9), None);
-        assert_eq!(public.points(7.0), Some(3));
+        assert_eq!(public.points(7.9), None);
+        assert_eq!(public.points(8.0), Some(3), "the arena's 8 m sphere");
         assert_eq!(a.scoring(true), Scoring::default(), "private matches: their own keys");
         // 2-pointers off, no close zone: dunks are 2-pointers too.
         let only_threes = ArenaPublic::default().with_scoring(&serde_json::json!({"two_point_goals_private": false})).scoring(true);

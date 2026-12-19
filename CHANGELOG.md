@@ -3,6 +3,20 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.7.8 (2026-12-19)
+
+### Fixed
+- Arena: a long shot's points follow the game's own 3-point bubble. The
+  arena's level data puts zone 0 (2 points) inside an 8 m sphere around a
+  point 0.67 m behind each goal's middle, tested where the disc was thrown
+  from; ours measured 7 m from where the disc went into the goal, so the
+  line was not where the game draws it. The 55 m zone 2 stays as before.
+- Arena: a match's own rules (`game-balance`, the Games page's per-match
+  card) reach the server's scoring, timers and mercy rule, not only the
+  players' games: a long shot set to 4 for one match stayed 3. This
+  server's own scoring keys (`two_point_goals_public` and the like) work
+  per match too, and no longer log "settings the game does not have".
+
 ## 0.7.7 (2026-12-19)
 
 ### Added
