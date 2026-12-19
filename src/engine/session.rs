@@ -3575,15 +3575,12 @@ impl Session {
         // showed "Server is locked". So a public match that sent everyone
         // back lets them in, keeps going until they've loaded, and sends
         // them back to the lobby too (`send_join_sequence`).
+        // A game already sent back from it (a spectator's, rejoining within
+        // a second, VM 2026-12-18) is let in and sent back again, but does
+        // not move the close: refused, it showed "Server is locked" (0.7.6).
         if self.close_at.is_some() && self.return_ev.is_some() && self.sent_back.contains(&from.ip()) {
-            let mut rej = [0u8; 20];
-            rej[16] = 4;
-            self.reliable_to(from, JOIN_REJECTED, &rej);
-            self.reliable_to(from, DISCONNECT, &[]);
-            info!(%from, "match over: refused a game that was already sent back to the lobby from it");
-            return;
-        }
-        if let Some(t) = self.close_at
+            info!(%from, "match over: a game sent back from it came again; sent back again, the close not moved");
+        } else if let Some(t) = self.close_at
             && self.return_ev.is_some()
         {
             let wait = Instant::now() + LATE_JOIN_GRACE;
@@ -5459,7 +5456,7 @@ impl Session {
         self.gear.slots.clear();
         self.gear.slots.extend(self.peers.iter().filter_map(|(a, p)| p.slot.map(|s| (*a, s as u32))));
         self.gear.gens.clear();
-        self.gear.gens.extend(self.peers.iter().map(|(a, p)| (*a, u16::from(p.generation.unwrap_or(0)))));
+        self.gear.gens.extend(self.peers.iter().map(|(a, p)| (*a, p.generation.unwrap_or(p.genidx))));
 
         let mut sf = [0u8; 16];
         sf[..8].copy_from_slice(&frame.to_le_bytes());
@@ -7706,6 +7703,14 @@ impl Session {
     /// The host gives this match its own balance changes (`game-balance`,
     /// replacing any it had; empty: the server's alone). Everyone in it gets
     /// the block again at once, as for `rules-reload`. How many were sent it.
+    /// The host's `open-doors`: how many events went out (0: not Gauss).
+    pub fn host_open_doors(&mut self) -> usize {
+        let outs = self.combat.as_ref().map(super::combat::Combat::open_doors).unwrap_or_default();
+        let n = outs.len();
+        self.combat_outs(outs);
+        n
+    }
+
     pub fn host_balance(&mut self, changes: serde_json::Map<String, serde_json::Value>) -> usize {
         self.own_balance = changes;
         let send: Vec<SocketAddr> = self.joined().into_iter().filter(|a| !self.balance_wait.contains_key(a)).collect();
@@ -8730,11 +8735,11 @@ mod server_mute_tests {
     }
 
     /// A spectator's game sent back to the lobby rejoined the finished match
-    /// within a second, again and again (VM 2026-12-18): once it has left
-    /// after being sent back it is refused, and spectators left over no
-    /// longer hold the match open the way players get to.
+    /// within a second, again and again (VM 2026-12-18): it is sent back
+    /// again without moving the close, and spectators left over no longer
+    /// hold the match open the way players get to.
     #[test]
-    fn a_game_sent_back_from_a_finished_match_is_not_let_back_in() {
+    fn a_game_sent_back_from_a_finished_match_does_not_hold_it_open() {
         let info = SessionInfo { lobby: Uuid::nil(), mode: 0, level: msg::LEVEL_SOCIAL };
         let mut s = Session::new(info, 1);
         let watcher: SocketAddr = "10.0.0.5:23614".parse().unwrap();
@@ -8753,8 +8758,10 @@ mod server_mute_tests {
         s.peers.insert(back, p);
         let mut req = vec![0u8; 41];
         req[37..41].copy_from_slice(&2u32.to_le_bytes());
+        let close = s.close_at;
         s.on_join_request(back, &req);
-        assert_eq!(s.peers[&back].stage, Stage::Handshake, "refused, not joined");
+        assert_ne!(s.peers[&back].stage, Stage::Handshake, "let in (refused, it showed Server is locked)");
+        assert_eq!(s.close_at, close, "the close not moved");
         // Someone new still gets in and is sent back.
         let fresh: SocketAddr = "10.0.0.6:6794".parse().unwrap();
         let mut p = joined_peer(Uuid::new_v4());

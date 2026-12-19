@@ -3,6 +3,37 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.7.7 (2026-12-19)
+
+### Added
+- `open-doors PORT|LOBBY|all` on the server's command line: a running Gauss
+  match's doors for every checkpoint reached so far are opened again,
+  without a restart.
+
+### Fixed
+- Gauss: the checkpoint doors open. Native's server toggles each group of
+  doors itself (checkpoint 1's 21.4 s after it is reached, checkpoint 2's
+  5 s after, and two more as the payload first reaches trackpoints 116 and
+  157); ours never sent those, so the doors stayed shut.
+- A spectator's game that comes back to a finished match is let in and
+  sent back to the lobby again, instead of being refused with "Server is
+  locked" (0.7.6). It still does not keep the match open.
+- Combat: a player who died no longer comes back alive where they died
+  before their game moves them to the spawn. The server revived everyone
+  itself 6.65 s after the kill; native's server never does: each victim's
+  own game asks when its respawn is due (it depends on the mode) and the
+  server passes that on at once. Ours now does the same, and only brings
+  someone back itself if their game never asks within 15 s.
+- Combat: hits name the player who landed them. The health update after a
+  hit carried slot 0 as the shooter for every hit, where native carries
+  the shooter's own player handle. The outline on an enemy you damage,
+  and the kill feed's killer ("invalid", or the wrong person), most likely
+  come from it.
+- Combat: REPAIR MATRIX heals keep the last hit's details, as native's
+  do, instead of showing as plain regeneration.
+- Combat: a player in a reused slot gets the right id in kills and hits
+  from the start, not only once their first body update arrives.
+
 ## 0.7.6 (2026-12-18)
 
 ### Fixed

@@ -56,6 +56,9 @@ pub enum GameCmd {
     /// -> partial object), on top of the server's; replaces any it had.
     /// Combat, arena and the social lobby alike.
     Balance(serde_json::Map<String, serde_json::Value>),
+    /// `open-doors TARGET`: a Gauss match's doors for the checkpoints the
+    /// payload has reached, sent again (doors that stayed shut).
+    OpenDoors,
 }
 
 fn channel() -> &'static broadcast::Sender<Arc<(Target, GameCmd)>> {

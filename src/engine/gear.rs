@@ -497,7 +497,15 @@ const DAMAGEABLE: [u8; 8] = [0x8e, 0xc2, 0x1d, 0x00, 0xd3, 0x15, 0x99, 0x3f];
 /// server brings them back itself.
 const RESPAWN_AFTER: Duration = Duration::from_secs(10);
 /// A match: native respawns the dead 6.65 s after the kill (Gauss recording).
-const MATCH_RESPAWN: Duration = Duration::from_millis(6650);
+/// A match: how long the server waits for a dead player's own game to ask
+/// to respawn before it brings them back itself. Native's server never
+/// respawns anyone: each victim's game asks when its respawn is due (Dyson
+/// server recording: 6.7-6.8 s after the kill, once 2.75 s; it depends on
+/// the mode) and the server passes the ask on at once. Ours respawned
+/// everyone itself 6.65 s after the kill: where the mode's wait was longer,
+/// the player came back alive where they died, free to move and shoot,
+/// until their game's own respawn moved them to the spawn ~2 s later.
+const MATCH_RESPAWN: Duration = Duration::from_secs(15);
 /// Just respawned: until the player's body is seen this far from where it
 /// died (their game moved it to a spawn), or `SPAWN_SETTLE` at most, they
 /// neither claim objectives nor take damage. The server's own body position
@@ -596,6 +604,12 @@ struct Life {
     regen_at: Option<Instant>,
     /// Respawned at, and where the body was then (see `SPAWN_MOVED`).
     respawned: Option<(Instant, Option<[f32; 3]>)>,
+    /// Who landed the last hit: their player handle (`gen << 16 | slot`),
+    /// the health row's field after the hit kind. Native (Dyson, Gauss and
+    /// Fission recordings, every hit on a player): each shooter's own handle,
+    /// kept through the heals and regeneration that follow; `ffffffff` with
+    /// no hit. Ours sent 0, crediting every hit to the player in slot 0.
+    by: u32,
 }
 
 impl Life {
@@ -606,7 +620,7 @@ impl Life {
 
 impl Default for Life {
     fn default() -> Self {
-        Self { health: FULL_HEALTH, core: FULL_CORE, hurt: None, dead: false, died_at: None, lost_at: None, regen_at: None, respawned: None }
+        Self { health: FULL_HEALTH, core: FULL_CORE, hurt: None, dead: false, died_at: None, lost_at: None, regen_at: None, respawned: None, by: u32::MAX }
     }
 }
 
@@ -632,7 +646,7 @@ fn health_body(owner: [u8; 8], slot: u32, life: &Life, entry: bool) -> Vec<u8> {
     let (kind, pos, cause, dir) = life.hurt.unwrap_or((0, [0.0; 3], if entry { [0xff; 8] } else { [0; 8] }, [0.0; 3]));
     b.extend_from_slice(&kind.to_le_bytes());
     b.extend_from_slice(&[0; 4]);
-    b.extend_from_slice(if life.hurt.is_some() { &[0; 4] } else { &[0xff; 4] });
+    b.extend_from_slice(&(if life.hurt.is_some() { life.by } else { u32::MAX }).to_le_bytes());
     for x in pos.into_iter().chain(dir) {
         b.extend_from_slice(&x.to_le_bytes());
     }
@@ -2295,6 +2309,7 @@ impl Gear {
         let landed = off_shield + off_core;
         let died = life.core <= 0.0;
         life.hurt = Some((kind, pos, cause, dir));
+        life.by = killer;
         life.lost_at = Some(now);
         life.regen_at = None;
         let mut v = Vec::new();
@@ -2529,11 +2544,10 @@ impl Gear {
                 vec![out(To::Others, ty, d)]
             }
             PLAYER_RESPAWN if d.len() >= 8 && self.in_match && !self.lives.get(&from).is_some_and(|l| l.dead) => {
-                // In a match the server respawns everyone (`MATCH_RESPAWN`
-                // after the kill). A lagging client's own ask came in after
-                // that and went out as a second respawn: the others' games
-                // then left its body where it respawned while it played on.
-                debug!(%from, "respawn ask from a player who is not dead: dropped (the server respawned them)");
+                // Already back (its own earlier ask, or the server's after
+                // `MATCH_RESPAWN`): a second respawn sent out left its body,
+                // in the others' games, where it respawned while it played on.
+                debug!(%from, "respawn ask from a player who is not dead: dropped (already respawned)");
                 Vec::new()
             }
             PLAYER_RESPAWN if d.len() >= 8 => {
@@ -3386,7 +3400,9 @@ impl Gear {
                 if !healed.insert(a) {
                     continue;
                 }
-                if let Some(o) = self.give_health(a, rate * dt * if a == m.who { self_mult } else { 1.0 }, m.who) {
+                // Native's ticks keep the last hit (its kind, shooter and
+                // place) as INSTANT REPAIR's do; only regeneration adds 8.
+                if let Some(o) = self.give_health_as(a, rate * dt * if a == m.who { self_mult } else { 1.0 }, m.who, true) {
                     ready.push((a, o));
                 }
             }
@@ -3451,9 +3467,9 @@ impl Gear {
             }
             self.drains.retain(|d| d.left > 0);
         }
-        // A dead player whose client never asked to respawn. In a match the
-        // server respawns everyone (native: `PlayerRespawn [damageable 8]
-        // [slot u32][0 u32]` 6.65 s after each kill in the Gauss recording).
+        // A dead player whose client never asked to respawn (in a match,
+        // `MATCH_RESPAWN`: the game's own ask normally comes first, as in
+        // native, `PlayerRespawn [damageable 8][slot u32][0 u32]`).
         let wait = if self.in_match { MATCH_RESPAWN } else { RESPAWN_AFTER };
         let stuck: Vec<SocketAddr> =
             self.lives.iter().filter(|(_, l)| l.dead && l.died_at.is_some_and(|t| now.duration_since(t) > wait)).map(|(a, _)| *a).collect();
@@ -5292,6 +5308,27 @@ mod tests {
         assert!(g.matrices.is_empty());
     }
 
+    /// Native (Dyson, Gauss, Fission): a health row names who landed the last
+    /// hit, as their handle (`gen << 16 | slot`), and a REPAIR MATRIX's ticks
+    /// keep that hit (kind and shooter). Ours sent 0: every hit was slot 0's.
+    #[test]
+    fn a_health_row_names_the_shooter_and_heals_keep_it() {
+        let (mut g, me, them, t0) = two_in_the_area();
+        g.gens.insert(me, 1);
+        let v = g.on_message(me, BULLET_COLLISION, &head_shot_on_slot_1(), t0);
+        let row = &v.iter().find(|o| o.ty == HEALTH_BROADCAST).expect("health").body;
+        assert_eq!(u32::from_le_bytes(row[28..32].try_into().unwrap()), 0x1_0000, "my handle: generation 1, slot 0");
+        let kind = u32::from_le_bytes(row[20..24].try_into().unwrap());
+        assert!(kind < HURT_REGEN);
+        g.teams.insert(me, 0);
+        g.teams.insert(them, 0);
+        g.on_message(me, HEAL_BUBBLE_ACTIVATE, &unhex("8ec21d00d315993fd1eb3d3fa8a2fdb10000000000000000"), t0);
+        let v = g.due(t0 + Duration::from_secs(1));
+        let heal = &v.iter().find(|(a, o)| *a == them && o.ty == HEALTH_BROADCAST).expect("heal").1.body;
+        assert_eq!(u32::from_le_bytes(heal[20..24].try_into().unwrap()), kind, "the hit's kind kept");
+        assert_eq!(u32::from_le_bytes(heal[28..32].try_into().unwrap()), 0x1_0000, "the shooter kept");
+    }
+
     /// INSTANT REPAIR (native lobby 2026-12-08): its client says thrown as it
     /// pops; 50 back at once to teammates within 3.5 m (the hit kept, kind
     /// and all), credited to the thrower, then the server's used state and
@@ -5988,6 +6025,29 @@ mod tests {
         let v = g.due(t + Duration::from_millis(12_500));
         let hb = &v.iter().find(|(w, o)| *w == them && o.ty == HEALTH_BROADCAST).expect("regen").1;
         assert_eq!(&hb.body[8..12], &0x1_0001u32.to_le_bytes());
+    }
+
+    /// In a match the dead player's own game says when they respawn (native
+    /// Dyson: its ask 6.7 s after the kill, passed on at once); the server
+    /// brings them back itself only if no ask ever comes.
+    #[test]
+    fn a_match_respawns_when_the_player_s_game_asks() {
+        let (mut g, _, them, t0) = two_in_the_area();
+        g.set_match(super::super::combat::LEVEL_GAUSS);
+        let life = g.lives.entry(them).or_default();
+        life.dead = true;
+        life.died_at = Some(t0);
+        let respawns = |v: &[(SocketAddr, Out)]| v.iter().filter(|(_, o)| o.ty == PLAYER_RESPAWN).count();
+        assert_eq!(respawns(&g.due(t0 + Duration::from_secs(7))), 0, "not where they died, before their game's own respawn");
+        assert!(!g.alive(them));
+        let v = g.on_message(them, PLAYER_RESPAWN, &unhex("8ec21d00d315993f0100000000000000"), t0 + Duration::from_secs(9));
+        assert_eq!(v[0].ty, PLAYER_RESPAWN);
+        assert!(g.alive(them));
+        // A game that never asks is brought back after `MATCH_RESPAWN`.
+        let life = g.lives.entry(them).or_default();
+        life.dead = true;
+        life.died_at = Some(t0);
+        assert_eq!(respawns(&g.due(t0 + MATCH_RESPAWN + Duration::from_millis(100))), 1);
     }
 
     /// In a match the server respawns the dead; a lagging client's own late

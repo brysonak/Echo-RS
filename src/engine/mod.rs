@@ -376,6 +376,10 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, ws: Ws, stop: &mut watch
                             let n = s.host_balance(m.clone());
                             info!(instance = idx, port, lobby = %s.info.lobby, documents = m.len(), players = n, "game-balance: this match's own balance, sent again to its players");
                         }
+                        target::GameCmd::OpenDoors => {
+                            let n = s.host_open_doors();
+                            info!(instance = idx, port, lobby = %s.info.lobby, events = n, "open-doors: the match's reached doors sent again");
+                        }
                     }
                     s.flush_reliable();
                     send_udp(socket, s).await;

@@ -550,6 +550,12 @@ async fn main() -> Result<()> {
                 tracing::info!(to = %to, ?cmd, game_servers = n, "game-rule: sent to the running games");
                 continue;
             }
+            if line.split_whitespace().next() == Some("open-doors") {
+                let to = engine::target::Target::parse(line.split_whitespace().nth(1).unwrap_or("all"));
+                let n = engine::target::send(to.clone(), engine::target::GameCmd::OpenDoors);
+                tracing::info!(to = %to, game_servers = n, "open-doors: sent to the running games");
+                continue;
+            }
             if line.split_whitespace().next() == Some("god-target") {
                 let rest = line.trim_start().strip_prefix("god-target").unwrap_or_default();
                 engine::god::set_target(engine::target::Target::parse(rest));
