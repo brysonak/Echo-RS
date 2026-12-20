@@ -523,11 +523,36 @@ pub struct Props {
     qc: QuarterCourt,
     /// Who the quarter-court disc was last granted to.
     qc_holder: Option<SocketAddr>,
+    /// The Fury's ship and controller entries (stock 2 and 3, christmas 28 and 44).
+    fury: u8,
+    fury_ctl: u8,
+    /// The christmas lobby's cube sat and timed script events (`xmas.rs`).
+    xmas: Option<Xmas>,
+}
+
+/// The christmas lobby's server-side scripts.
+struct Xmas {
+    sat: super::xmas::CubeSat,
+    /// The sat was a player's when last stepped.
+    sat_taken: bool,
+    timers: super::xmas::Timers,
+    events: Vec<super::xmas::Event>,
 }
 
 fn unhex(t: &str) -> Vec<u8> {
     let t = t.trim();
     (0..t.len() / 2).map(|i| u8::from_str_radix(&t[2 * i..2 * i + 2], 16).unwrap_or(0)).collect()
+}
+
+/// The christmas lobby's (`xmas.rs`): its own `b1c75c04`, stock's others.
+fn xmas_baselines() -> &'static [(u32, u64, Vec<u8>)] {
+    static B: OnceLock<Vec<(u32, u64, Vec<u8>)>> = OnceLock::new();
+    B.get_or_init(|| {
+        baselines()
+            .iter()
+            .map(|(id, key, d)| if *id == FURY_SET { (*id, *key, unhex(include_str!("data/props_b1c75c04_xmas.hex"))) } else { (*id, *key, d.clone()) })
+            .collect()
+    })
 }
 
 /// The native server's first message for each set: every object at rest.
@@ -552,13 +577,51 @@ impl Default for Props {
 
 impl Props {
     pub fn new() -> Self {
-        let sets = baselines()
+        Self::season(super::xmas::on())
+    }
+
+    /// The stock lobby's objects, or (`xmas`) the christmas lobby's.
+    pub fn season(xmas: bool) -> Self {
+        let sets = if xmas { xmas_baselines() } else { baselines() }
             .iter()
             .map(|(id, key_base, d)| Set { id: *id, key_base: *key_base, entries: records(d).into_iter().map(|record| Entry::new(record, None)).collect() })
             .collect();
-        let mut p = Self { sets, pilot: None, flight: None, fury_home: [0.0; 3], vars: Vec::new(), vars_changed: false, qc: QuarterCourt::default(), qc_holder: None };
-        p.fury_home = p.entry(FURY).map_or([0.0; 3], |e| position(&e.record));
+        let now = Instant::now();
+        let (fury, fury_ctl) = if xmas { (super::xmas::FURY, super::xmas::FURY_CONTROLLER) } else { (FURY, FURY_CONTROLLER) };
+        let xmas = xmas.then(|| Xmas { sat: super::xmas::CubeSat::new(now), sat_taken: false, timers: super::xmas::Timers::new(now), events: Vec::new() });
+        let mut p = Self { sets, pilot: None, flight: None, fury_home: [0.0; 3], vars: Vec::new(), vars_changed: false, qc: QuarterCourt::default(), qc_holder: None, fury, fury_ctl, xmas };
+        p.fury_home = p.entry(fury).map_or([0.0; 3], |e| position(&e.record));
         p
+    }
+
+    /// The christmas scripts' events since the last call, for every peer.
+    pub fn take_events(&mut self) -> Vec<super::xmas::Event> {
+        self.xmas.as_mut().map(|x| std::mem::take(&mut x.events)).unwrap_or_default()
+    }
+
+    /// The christmas cube sat: the server flies it unless a player has it.
+    fn sat_step(&mut self, now: Instant) {
+        let Some(x) = self.xmas.as_mut() else { return };
+        x.events.extend(x.timers.due(now));
+        let Some(e) = self.sets.iter_mut().find(|s| s.id == FURY_SET).and_then(|s| s.entries.iter_mut().find(|e| entry_of(&e.record) == super::xmas::SAT)) else {
+            return;
+        };
+        if e.owner.is_some() {
+            x.sat_taken = true;
+            return;
+        }
+        if std::mem::take(&mut x.sat_taken) {
+            tracing::debug!(at = ?position(&e.record), "christmas cube sat: the server flies it again");
+            x.sat.resume(position(&e.record), now);
+        }
+        x.sat.step(now);
+        e.sim = None;
+        e.touched = now;
+        set_position(&mut e.record, x.sat.pos);
+        set_velocity(&mut e.record, x.sat.vel);
+        set_bit(&mut e.record, ASLEEP, false);
+        set_bit(&mut e.record, HELD, false);
+        set_bit(&mut e.record, EXCLUSIVE, false);
     }
 
     fn entry(&self, n: u8) -> Option<&Entry> {
@@ -586,7 +649,7 @@ impl Props {
             }
         }
         match sym {
-            FURY_ENGINE_ON if self.entry(FURY_CONTROLLER).is_some_and(|c| c.owner == Some(from)) => {
+            FURY_ENGINE_ON if self.entry(self.fury_ctl).is_some_and(|c| c.owner == Some(from)) => {
                 tracing::debug!(%from, "Fury: engine on");
                 self.pilot = Some(from);
                 self.set_var(VAR_FURY_ENGINE, 1);
@@ -661,7 +724,7 @@ impl Props {
     /// The Fury or a released object is moving: their state should go out
     /// every few frames.
     pub fn active(&self) -> bool {
-        self.flight.is_some() || self.sets.iter().flat_map(|s| &s.entries).any(|e| e.sim.is_some())
+        self.flight.is_some() || self.xmas.is_some() || self.sets.iter().flat_map(|s| &s.entries).any(|e| e.sim.is_some())
     }
 
     /// Fly the Fury (call every server frame).
@@ -672,15 +735,17 @@ impl Props {
     /// keeps turning, slowing down, then sleeps.
     pub fn step(&mut self, now: Instant) {
         self.qc_step(now);
-        // Released objects still moving (the Fury flies its own way below).
+        self.sat_step(now);
+        // Released objects still moving (the Fury and the cube sat fly their own way).
+        let (fury, sat) = (self.fury, self.xmas.as_ref().map(|_| super::xmas::SAT));
         for s in &mut self.sets {
             let fury_set = s.id == FURY_SET;
-            for e in s.entries.iter_mut().filter(|e| e.owner.is_none() && !(fury_set && entry_of(&e.record) == FURY)) {
+            for e in s.entries.iter_mut().filter(|e| e.owner.is_none() && !(fury_set && (entry_of(&e.record) == fury || Some(entry_of(&e.record)) == sat))) {
                 e.fly(now);
             }
         }
         self.respawn_untouched(now);
-        let held = self.entry(FURY_CONTROLLER).filter(|c| c.owner.is_some() && bit(&c.record, HELD)).map(|c| (c.owner, rotation(&c.record)));
+        let held = self.entry(self.fury_ctl).filter(|c| c.owner.is_some() && bit(&c.record, HELD)).map(|c| (c.owner, rotation(&c.record)));
         // The engine stops with the hand that started it.
         if self.pilot.is_some() && held.map(|h| h.0) != Some(self.pilot) {
             self.engine_off();
@@ -688,7 +753,7 @@ impl Props {
         let thrust = self.pilot.is_some();
         let aim = held.map(|h| h.1);
         // Somebody picked the ship itself up: it is theirs, not ours.
-        let Some(ship) = self.entry(FURY).filter(|e| e.owner.is_none()).map(|e| e.record) else {
+        let Some(ship) = self.entry(self.fury).filter(|e| e.owner.is_none()).map(|e| e.record) else {
             self.flight = None;
             return;
         };
@@ -734,7 +799,8 @@ impl Props {
         if stopped {
             self.flight = None;
         }
-        if let Some(e) = self.entry_mut(FURY) {
+        let fury = self.fury;
+        if let Some(e) = self.entry_mut(fury) {
             set_position(&mut e.record, pos);
             set_velocity(&mut e.record, vel);
             set_rotation(&mut e.record, rot);
@@ -823,10 +889,11 @@ impl Props {
     /// they start, go back there (the Fury too, unless it is flying).
     fn respawn_untouched(&mut self, now: Instant) {
         let flying = self.flight.is_some() || self.pilot.is_some();
+        let (fury, sat) = (self.fury, self.xmas.as_ref().map(|_| super::xmas::SAT));
         for s in &mut self.sets {
             let fury_set = s.id == FURY_SET;
             for e in s.entries.iter_mut() {
-                if fury_set && entry_of(&e.record) == FURY && flying {
+                if fury_set && (entry_of(&e.record) == fury && flying || Some(entry_of(&e.record)) == sat) {
                     e.touched = now;
                     continue;
                 }
@@ -899,6 +966,52 @@ impl Props {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The christmas lobby: its 36 objects, the Fury on 28 and 44, and the
+    /// cube sat flown by the server (moving, awake, sent to everyone) until
+    /// a player takes it, then from where they left it.
+    #[test]
+    fn the_christmas_lobby_has_its_own_objects_fury_and_cube_sat() {
+        let mut p = Props::season(true);
+        let sent = records(&p.broadcast(0, 0)[0].1);
+        assert_eq!(sent.len(), 36);
+        assert_eq!((p.fury, p.fury_ctl), (28, 44));
+        assert!(p.entry(28).is_some() && p.entry(44).is_some());
+        assert!(p.active());
+        let sat = |p: &Props| p.entry(super::super::xmas::SAT).expect("sat").record;
+        let start = position(&sat(&p));
+        let mut t = Instant::now();
+        for _ in 0..(10 * 90) {
+            t += Duration::from_millis(11);
+            p.step(t);
+        }
+        let r = sat(&p);
+        assert!(!bit(&r, ASLEEP));
+        let moved = position(&r);
+        assert!((0..3).map(|k| (moved[k] - start[k]).powi(2)).sum::<f64>() > 1.0, "{start:?} -> {moved:?}");
+        // A player takes it and lets go somewhere else.
+        let mut held = r;
+        set_position(&mut held, [-8.0, 1.0, 1.0]);
+        p.observe(addr(), &message(&held));
+        p.step(t);
+        assert_eq!(position(&sat(&p)), [-8.0, 1.0, 1.0]);
+        p.forget(addr());
+        t += Duration::from_millis(11);
+        p.step(t);
+        let back = position(&sat(&p));
+        assert!((back[0] + 8.0).abs() < 0.1 && (back[2] - 1.0).abs() < 0.1, "{back:?}");
+        // Snowballs come back for everyone within seconds.
+        for _ in 0..(8 * 90) {
+            t += Duration::from_millis(11);
+            p.step(t);
+        }
+        assert!(p.take_events().iter().any(|e| e.sym == super::super::xmas::EV_SNOWBALL_RESPAWN));
+        // The stock lobby has none of it.
+        let mut stock = Props::season(false);
+        assert_eq!((stock.fury, stock.fury_ctl), (FURY, FURY_CONTROLLER));
+        stock.step(t);
+        assert!(stock.take_events().is_empty());
+    }
 
     #[test]
     fn an_object_its_owner_stopped_sending_is_the_servers_again() {

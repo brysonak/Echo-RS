@@ -99,7 +99,7 @@ const STOCK_WEAPONS: &str = include_str!("data/mp_weapon_settings_stock.json");
 pub const ECHOCOMBAT_ONLY_GEAR: [(&str, &str); 4] = [("tacmods", "smoke"), ("tacmods", "buff"), ("tacmods", "point"), ("ordnances", "drone")];
 
 /// The gear list for games without EchoCombat: EchoCombat's without
-/// UMBRAL VEIL, OVERCHARGE, NEUTRON and DRONE.
+/// UMBRAL VEIL, OVERCHARGE, CIRCUIT BREAKER (was NEUTRON) and DRONE.
 fn stock_equipment() -> String {
     let mut doc: Value = serde_json::from_str(ECHOCOMBAT_EQUIPMENT).expect("mp_equipment_echocombat.json");
     for (list, name) in ECHOCOMBAT_ONLY_GEAR {
@@ -587,7 +587,7 @@ mod tests {
             assert_eq!(w.pointer("/ability_properties/smoke/duration").and_then(Value::as_f64), Some(240.0), "level {level:#x}");
             // EchoCombat's gear list without its own four.
             let e = document(body, "mp_equipment").expect("gear list").to_string();
-            for name in ["UMBRAL VEIL", "OVERCHARGE", "NEUTRON", "DRONE"] {
+            for name in ["UMBRAL VEIL", "OVERCHARGE", "CIRCUIT BREAKER", "DRONE"] {
                 assert!(!e.contains(name), "level {level:#x}: {name} in a stock gear list");
             }
             for name in ["THREAT SCANNER", "PHASE SHIFT", "TRANSLOCATOR", "PROTOSTAR"] {

@@ -304,3 +304,61 @@ mod tests {
         assert!(moves > 1000 && crossed * 100 < moves, "{crossed} of {moves}");
     }
 }
+
+#[cfg(test)]
+mod orientation_probe {
+    /// Real players' paths (a NetRecorder `msgs.csv`, `PROBE_CSV`) against
+    /// `PROBE_LEVEL`'s walls as they are, mirrored and turned: the right
+    /// orientation is the one the paths almost never cross.
+    #[test]
+    #[ignore]
+    fn paths_against_turned_walls() {
+        let csv = std::fs::read_to_string(std::env::var("PROBE_CSV").expect("PROBE_CSV")).expect("csv");
+        let level = u64::from_str_radix(std::env::var("PROBE_LEVEL").expect("PROBE_LEVEL").trim_start_matches("0x"), 16).expect("level");
+        let w = super::of(level).expect("walls");
+        let field = |d: &[u8], bit: usize| {
+            let mut v = 0u32;
+            for k in 0..19 {
+                let i = bit + k;
+                v |= u32::from((d[i >> 3] >> (i & 7)) & 1) << k;
+            }
+            (v as i32 - 250_000) as f32 / 1000.0
+        };
+        let mut last: std::collections::HashMap<String, [f32; 3]> = Default::default();
+        let mut segs = Vec::new();
+        for line in csv.lines() {
+            let c: Vec<&str> = line.split(',').collect();
+            // A server's recording has the bodies coming in, a client's going out too.
+            if c.len() < 8 || c[6] != "64" || !c[4].contains("Physics") {
+                continue;
+            }
+            let d: Vec<u8> = (0..c[7].len() / 2).map(|i| u8::from_str_radix(&c[7][2 * i..2 * i + 2], 16).unwrap_or(0)).collect();
+            if d.len() != 64 || d[4..8] != [0x8e, 0xc2, 0x1d, 0x00] {
+                continue;
+            }
+            let p = [field(&d, 267), field(&d, 286), field(&d, 305)];
+            let who = format!("{}{}{:?}", c[0], c.get(8).copied().unwrap_or(""), &d[..4]);
+            if let Some(l) = last.insert(who, p) {
+                let step = ((p[0] - l[0]).powi(2) + (p[1] - l[1]).powi(2) + (p[2] - l[2]).powi(2)).sqrt();
+                if step > 0.05 && step < 1.0 {
+                    segs.push((l, p));
+                }
+            }
+        }
+        let turns: [(&str, fn([f32; 3]) -> [f32; 3]); 9] = [
+            ("z up", |p| [p[0], -p[2], p[1]]),
+            ("z up -y", |p| [p[0], p[2], -p[1]]),
+            ("swap yz", |p| [p[0], p[2], p[1]]),
+            ("as is", |p| p),
+            ("mirror x", |p| [-p[0], p[1], p[2]]),
+            ("mirror z", |p| [p[0], p[1], -p[2]]),
+            ("turn 180", |p| [-p[0], p[1], -p[2]]),
+            ("turn 90", |p| [p[2], p[1], -p[0]]),
+            ("turn 270", |p| [-p[2], p[1], p[0]]),
+        ];
+        for (name, f) in turns {
+            let n = segs.iter().filter(|(a, b)| w.blocked(f(*a), f(*b), 0.0)).count();
+            println!("{level:016x} {name:9} {n:6} of {} moves through a wall", segs.len());
+        }
+    }
+}

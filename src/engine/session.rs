@@ -2027,6 +2027,11 @@ pub struct Session {
     arena_checks: super::arena_checks::ArenaChecks,
     /// Games VeilNet showed have EchoCombat.
     ec_clients: HashSet<SocketAddr>,
+    /// Games that speak VeilNet over their game connection (msg::VEILNET):
+    /// VeilNet's answers to them go that way, never as raw packets.
+    veil_bcast: HashSet<SocketAddr>,
+    /// VeilNet packets that came over game connections, for the engine loop.
+    pub veil_inbox: Vec<(SocketAddr, u8, u32)>,
     /// Games given the stock gear tables (no EchoCombat seen yet): they get
     /// EchoCombat's if it shows up later.
     stock_balance: HashSet<SocketAddr>,
@@ -2458,6 +2463,8 @@ impl Session {
             arena_changed: HashMap::new(),
             arena_checks: Default::default(),
             ec_clients: HashSet::new(),
+            veil_bcast: HashSet::new(),
+            veil_inbox: Vec::new(),
             stock_balance: HashSet::new(),
             balance_wait: HashMap::new(),
             departed: HashMap::new(),
@@ -2890,6 +2897,16 @@ impl Session {
         }
     }
 
+    /// Does this game take VeilNet over its game connection?
+    pub fn veil_over_game(&self, to: SocketAddr) -> bool {
+        self.veil_bcast.contains(&to) && self.peers.contains_key(&to)
+    }
+
+    /// A VeilNet packet to a game over its game connection.
+    pub fn veil_send(&mut self, to: SocketAddr, d: &[u8]) {
+        self.reliable_to(to, VEILNET, d);
+    }
+
     /// Everyone in the match (players and spectators).
     pub fn peer_addrs(&self) -> Vec<SocketAddr> {
         self.peers.keys().copied().collect()
@@ -3298,6 +3315,19 @@ impl Session {
                 self.relay_reliable_about(from, ty, d, true, pushed);
             }
             EMOTE if reliable => self.relay_reliable(from, ty, d, true),
+            // EchoCombat's VeilNet over the game's connection: never relayed,
+            // only an authenticated peer of this session gets here.
+            VEILNET if reliable => match super::veilnet::parse(d) {
+                Some((kind, id)) if self.peers.contains_key(&from) => {
+                    if self.veil_bcast.insert(from) {
+                        info!(%from, "VeilNet over the game connection");
+                    }
+                    if self.veil_inbox.len() < 256 {
+                        self.veil_inbox.push((from, kind, id));
+                    }
+                }
+                _ => debug!(%from, len = d.len(), "VeilNet message dropped (not a VeilNet packet)"),
+            },
             SENSOR_PING if reliable => self.relay_team(from, ty, d),
             _ if reliable && super::gear::handles(ty) => {
                 let outs = self.gear.on_message(from, ty, d, Instant::now());
@@ -4892,6 +4922,7 @@ impl Session {
     // ── Departures ─────────────────────────────────────────────────────────
 
     fn remove_peer(&mut self, addr: SocketAddr, code: pb::lobby_entrant_removed_message::Code) {
+        self.veil_bcast.remove(&addr);
         self.drop_peer(addr, Some(code));
     }
 
@@ -7626,6 +7657,20 @@ impl Session {
         }
         if self.props.take_round_start() {
             let ev = component_event(msg::EV_ENABLE_SCORING, msg::MOD_LOBBY_SCORING, msg::LOBBY_SCORING_HANDLE, FILTER_ALL);
+            for a in self.joined() {
+                self.reliable_to(a, COMPONENT_EVENT, &ev);
+            }
+        }
+        // The christmas lobby's scripts that run on native's server (`xmas.rs`):
+        // every peer gets them on the actor's handle here, as native's level
+        // scripts send them (filter 13).
+        for e in self.props.take_events() {
+            let Some(handle) = msg::social_handle(e.actor) else {
+                warn!(actor = format_args!("{:#018x}", e.actor), "christmas lobby: no net handle for a script's actor");
+                continue;
+            };
+            debug!(sym = format_args!("{:#018x}", e.sym), handle, "christmas lobby: script event to all");
+            let ev = component_event(e.sym, e.module, handle, FILTER_ALL_ALT);
             for a in self.joined() {
                 self.reliable_to(a, COMPONENT_EVENT, &ev);
             }

@@ -3,6 +3,24 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## Unreleased
+
+### Added
+- Christmas lobby (`--season xmas`, the launcher's "Christmas lobby"):
+  every lobby on the server is the christmas one, as a native server
+  running the PC christmas map plays it.
+  - Its 36 lobby objects where they start (stock has 18), so every player
+    sees them in the same place.
+  - The Fury flies as in the stock lobby, on the christmas lobby's own
+    entries (ship 28, controller 44).
+  - The cube sat is the server's: it flies its loop of stops for everyone,
+    and goes on from wherever a player lets go of it. Its snowballs come
+    back every 5 to 7 s for everyone. One stretch of its loop is not
+    native's (the recording missed it), and it does not home on players
+    or shoot at them.
+  - The train's whistle every 35 to 41 s, as native's server sends it.
+  Players without the christmas map see its objects in the wrong places.
+
 ## 0.7.8 (2026-12-19)
 
 ### Fixed

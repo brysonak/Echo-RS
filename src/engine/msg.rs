@@ -17,6 +17,12 @@ pub const PING_UPDATE: u64 = h("SBroadcasterPingUpdate");
 pub const KEEPALIVE: u64 = 0;
 pub const DISCONNECT: u64 = h("SBroadcasterDisconnectEvent");
 pub const RELIABLE_BATCH: u64 = h("SBroadcasterReliableBatchEvent");
+/// EchoCombat's VeilNet over the game's own (MAC'd, encrypted) connection:
+/// a reliable message whose body is the 16-byte VeilNet packet. The game has
+/// no listener for it; the EVR runtime hooks delivery (combat/veilnet.cpp,
+/// VEILNET_MSG). A server without this type logs it as unhandled and the
+/// client falls back to raw VeilNet packets.
+pub const VEILNET: u64 = h("SEchoCombatVeilNet");
 
 pub const JOIN_REQUEST: u64 = h("SNSLobbyJoinRequestv4");
 pub const JOIN_REJECTED: u64 = h("SNSLobbyJoinRejectedInternal");
@@ -612,6 +618,15 @@ pub fn ids_reply(level: u64, session_level: u64, mode: u64) -> Option<&'static [
     ids_response(level, session_level, mode)
 }
 
+/// The net handle this server gives `actor` in the social lobby (its
+/// IdsResponse as sent: `[level][names u64 * n][handles u16 * n]`).
+pub fn social_handle(actor: u64) -> Option<u16> {
+    let b = ids_reply(LEVEL_SOCIAL, LEVEL_SOCIAL, 0)?;
+    let n = b.len().checked_sub(8)? / 10;
+    let i = (0..n).find(|i| b[8 + 8 * i..16 + 8 * i] == actor.to_le_bytes())?;
+    Some(u16::from_le_bytes([b[8 + 8 * n + 2 * i], b[9 + 8 * n + 2 * i]]))
+}
+
 /// A captured IdsResponse or replicated-vars `body` relabelled for `level`:
 /// both lead with a level hash, and clients drop one for another level.
 pub fn relabel_level(body: &[u8], level: u64) -> Vec<u8> {
@@ -919,6 +934,9 @@ mod season_ids_tests {
         all.dedup();
         assert_eq!(all.len(), n);
         assert!(sent.iter().any(|e| e.0 == 0xe15c_414f_b203_021f), "a christmas-only actor");
+        // The christmas scripts the server raises events on (native: 0x36, 0x48).
+        assert_eq!(social_handle(super::super::xmas::SAT_ACTOR), Some(0xe6));
+        assert_eq!(social_handle(super::super::xmas::TRAIN_ACTOR), Some(0xf8));
         // Other levels are answered as before.
         assert_eq!(ids_reply(LEVEL_ARENA, LEVEL_ARENA, 0), ids_response(LEVEL_ARENA, LEVEL_ARENA, 0));
     }

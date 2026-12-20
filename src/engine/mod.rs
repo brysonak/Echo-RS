@@ -28,6 +28,7 @@ pub mod target;
 pub mod transport;
 pub mod veilnet;
 pub mod walls;
+pub mod xmas;
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -482,6 +483,12 @@ async fn handle_datagram(socket: &UdpSocket, session: &mut Option<Session>, veil
             }
             return;
         };
+        // A game that speaks VeilNet over its game connection: raw packets
+        // from it (or spoofed as it) are not taken.
+        if session.as_ref().is_some_and(|s| s.veil_over_game(peer)) {
+            debug!(%from, "raw VeilNet packet from a game that uses its game connection: dropped");
+            return;
+        }
         veil.sync_session(session.as_ref().map(|s| (s.info.lobby, s.info.mode, s.info.level)));
         let mut out = veilnet::Out::new();
         // VeilNet's own address: its answers and relays go back there.
@@ -497,7 +504,7 @@ async fn handle_datagram(socket: &UdpSocket, session: &mut Option<Session>, veil
             }
             veil_sync(s, veil, &mut out);
         }
-        send_veil(socket, out).await;
+        send_veil(socket, session.as_mut(), out).await;
         return;
     }
     if d.len() == 16 && u64::from_le_bytes(d[..8].try_into().expect("8")) == msg::RAW_PING_REQUEST {
@@ -521,7 +528,27 @@ async fn handle_datagram(socket: &UdpSocket, session: &mut Option<Session>, veil
     }
     if let Some(s) = session.as_mut() {
         s.on_packet(from, d);
+        veil_from_games(socket, s, veil).await;
     }
+}
+
+/// VeilNet packets that came over game connections (msg::VEILNET): the
+/// sender is the session's own authenticated peer.
+async fn veil_from_games(socket: &UdpSocket, s: &mut Session, veil: &mut veilnet::VeilNet) {
+    if s.veil_inbox.is_empty() {
+        return;
+    }
+    let inbox = std::mem::take(&mut s.veil_inbox);
+    veil.sync_session(Some((s.info.lobby, s.info.mode, s.info.level)));
+    let mut out = veilnet::Out::new();
+    for (from, kind, id) in inbox {
+        let fresh = veil.handle(from, kind, id, Instant::now(), &mut out);
+        if fresh && kind == b'P' {
+            s.point_token(from);
+        }
+    }
+    veil_sync(s, veil, &mut out);
+    send_veil(socket, Some(s), out).await;
 }
 
 /// EchoCombat's rules both ways: the match's state to VeilNet (may a PAUSE
@@ -533,7 +560,7 @@ async fn veil_pass(socket: &UdpSocket, s: &mut Session, veil: &mut veilnet::Veil
     veil.sync_session(Some((s.info.lobby, s.info.mode, s.info.level)));
     veil.tick(Instant::now(), &mut veil_out);
     veil_sync(s, veil, &mut veil_out);
-    send_veil(socket, veil_out).await;
+    send_veil(socket, Some(s), veil_out).await;
 }
 
 /// How long an empty session waits before it ends: briefly once someone had
@@ -606,9 +633,17 @@ fn is_v6(socket: &UdpSocket) -> bool {
     socket.local_addr().is_ok_and(|l| l.is_ipv6())
 }
 
-async fn send_veil(socket: &UdpSocket, out: veilnet::Out) {
+/// VeilNet's packets: over the game connection to games that speak it
+/// there, as raw packets to the rest.
+async fn send_veil(socket: &UdpSocket, mut session: Option<&mut Session>, out: veilnet::Out) {
     let v6 = is_v6(socket);
     for (to, d) in out {
+        if let Some(s) = session.as_deref_mut()
+            && s.veil_over_game(to)
+        {
+            s.veil_send(to, &d);
+            continue;
+        }
         if let Err(e) = send_to(socket, v6, &d, to).await {
             debug!(%to, error = %e, "udp send failed");
         }

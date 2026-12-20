@@ -187,6 +187,11 @@ struct Args {
     /// fifth share their team's five spawn points.
     #[arg(long, env = "ERS_ALLOW_8V8", value_parser = clap::builder::BoolishValueParser::new())]
     allow_8v8: bool,
+    /// A seasonal lobby for every lobby on this server: `xmas` (the
+    /// christmas lobby's objects, cube sat and train; players without the
+    /// christmas map see its objects in the wrong places), or `none`.
+    #[arg(long, env = "ERS_SEASON", default_value = "none", value_parser = ["none", "xmas"])]
+    season: String,
     /// Players whose voice no one hears, by platform id (`OVR_ORG-123`,
     /// comma-separated). `mute ID` / `unmute ID` on stdin change it live.
     #[arg(long, env = "ERS_MUTED", value_delimiter = ',')]
@@ -491,6 +496,10 @@ async fn main() -> Result<()> {
     }
     engine::session::set_frame_hz(args.frame_hz);
     engine::session::set_allow_8v8(args.allow_8v8);
+    engine::xmas::set_on(args.season == "xmas");
+    if engine::xmas::on() {
+        info!("season: christmas lobby (every lobby on this server)");
+    }
     for id in args.muted.iter().filter(|s| !s.trim().is_empty()) {
         match engine::session::set_server_mute(id, true) {
             Some(_) => info!(id = id.trim(), "voice muted server-wide"),

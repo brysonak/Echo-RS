@@ -113,7 +113,7 @@ pub fn packet(kind: u8, id: u32) -> [u8; PACKET_LEN] {
 fn what(kind: u8) -> &'static str {
     match kind {
         b'V' => "UMBRAL VEIL",
-        b'P' => "NEUTRON",
+        b'P' => "CIRCUIT BREAKER",
         b'T' => "TRANSLOCATOR",
         b'O' => "OVERCHARGE",
         b'M' => "MEDIGUN",
@@ -131,6 +131,9 @@ pub struct VeilNet {
     seen: VecDeque<u32>,
     session: Option<Uuid>,
     private: bool,
+    /// A Combat private match: only there do SERIES-10 ONLY and LOADOUTS
+    /// apply (an Arena private match got S10 chassis, 2026-12-20).
+    combat_private: bool,
     payload_map: bool,
     loadouts: u32,
     chassis: bool,
@@ -161,6 +164,7 @@ impl VeilNet {
             seen: VecDeque::with_capacity(32),
             session: None,
             private: false,
+            combat_private: false,
             payload_map: false,
             loadouts: 0,
             chassis: false,
@@ -197,6 +201,7 @@ impl VeilNet {
         self.map_ask = None;
         self.session = Some(lobby);
         self.private = mode == MODE_COMBAT_PRIVATE || mode == MODE_ARENA_PRIVATE;
+        self.combat_private = mode == MODE_COMBAT_PRIVATE;
         self.payload_map = level == LEVEL_FISSION || level == LEVEL_GAUSS;
         self.loadouts = 0;
         self.chassis = false;
@@ -345,9 +350,17 @@ impl VeilNet {
                 self.resume_at = (want == PAUSE_RESUMING).then(|| now + RESUME);
             }
         } else if id & WANT_CHASSIS != 0 {
-            self.chassis = id & 1 != 0;
+            if self.combat_private {
+                self.chassis = id & 1 != 0;
+            } else {
+                debug!(client = %from, "VeilNet: SERIES-10 ONLY refused (not a Combat private match)");
+            }
         } else if id <= LOADOUT_NEW {
-            self.loadouts = id;
+            if self.combat_private {
+                self.loadouts = id;
+            } else {
+                debug!(client = %from, "VeilNet: LOADOUTS refused (not a Combat private match)");
+            }
         }
         if self.rules_word() != before {
             let n = self.tell_rules(now, out);
@@ -513,6 +526,33 @@ medigun=0"));
         out.clear();
         v.handle(a(2), b'M', 9, now, &mut out);
         assert!(out.is_empty(), "MEDIGUN is off on this server");
+    }
+
+    #[test]
+    fn veilnet_message_id_is_the_runtimes() {
+        // runtime/src/combat/veilnet.cpp VEILNET_MSG must match.
+        assert_eq!(crate::engine::msg::VEILNET, 0x0348_56d1_6f0c_b56a);
+        assert_eq!(crate::engine::msg::VEILNET, crate::wire::symbol::mat_sym("SEchoCombatVeilNet"));
+    }
+
+    #[test]
+    fn series_10_and_loadouts_are_combat_only() {
+        let mut v = VeilNet::new(true, false);
+        let now = Instant::now();
+        let mut out = Out::new();
+        // An Arena private match: SERIES-10 ONLY and LOADOUTS asks change nothing.
+        v.sync_session(Some((Uuid::new_v4(), MODE_ARENA_PRIVATE, symbol("mpl_arena_a"))));
+        v.handle(a(1), b'C', WANT_CHASSIS | 1, now, &mut out);
+        v.handle(a(1), b'C', 1, now, &mut out);
+        assert!(!v.chassis);
+        assert_eq!(v.loadouts, 0);
+        // A Combat private match: they apply; a following Arena session starts clean.
+        v.sync_session(Some((Uuid::new_v4(), MODE_COMBAT_PRIVATE, symbol("mpl_combat_dyson"))));
+        v.handle(a(1), b'C', WANT_CHASSIS | 1, now, &mut out);
+        assert!(v.chassis);
+        v.sync_session(Some((Uuid::new_v4(), MODE_ARENA_PRIVATE, symbol("mpl_arena_a"))));
+        assert!(!v.chassis);
+        assert_eq!(v.rules_word() & 1 << 2, 0);
     }
 
     #[test]
