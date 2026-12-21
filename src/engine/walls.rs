@@ -15,7 +15,7 @@ use super::combat::{LEVEL_COMBUSTION, LEVEL_DYSON, LEVEL_FISSION, LEVEL_GAUSS};
 
 const CELL: f32 = 2.0;
 
-type Tri = [[f32; 3]; 3];
+pub type Tri = [[f32; 3]; 3];
 
 pub struct Walls {
     tris: Vec<Tri>,
@@ -55,6 +55,12 @@ pub fn solid(level: u64) -> Option<&'static Walls> {
         return Some(ARENA_SOLID.get_or_init(|| Walls::parse(include_bytes!("data/arena_solid_collision.bin"))));
     }
     of(level)
+}
+
+/// The christmas lobby's solid surfaces (its own main room, the stock wings).
+pub fn christmas() -> &'static Walls {
+    static XMAS: OnceLock<Walls> = OnceLock::new();
+    XMAS.get_or_init(|| Walls::parse(include_bytes!("data/lobby_xmas_collision.bin")))
 }
 
 fn key(p: [f32; 3]) -> (i32, i32, i32) {
@@ -204,6 +210,65 @@ impl Walls {
         }
         Some((t, n))
     }
+}
+
+impl Walls {
+    /// Every surface that comes within `r` of `p`.
+    pub fn around(&self, p: [f32; 3], r: f32) -> Vec<Tri> {
+        let (lo, hi) = (key(p.map(|x| x - r)), key(p.map(|x| x + r)));
+        let mut near: Vec<u32> = Vec::new();
+        for x in lo.0..=hi.0 {
+            for y in lo.1..=hi.1 {
+                for z in lo.2..=hi.2 {
+                    near.extend(self.grid.get(&(x, y, z)).into_iter().flatten().filter(|&&i| {
+                        let c = closest(&self.tris[i as usize], p);
+                        (0..3).map(|k| (p[k] - c[k]).powi(2)).sum::<f32>() < r * r
+                    }));
+                }
+            }
+        }
+        near.sort_unstable();
+        near.dedup();
+        near.into_iter().map(|i| self.tris[i as usize]).collect()
+    }
+}
+
+/// The point of triangle `t` nearest to `p` (Ericson, Real-Time Collision
+/// Detection, 5.1.5).
+pub fn closest(t: &Tri, p: [f32; 3]) -> [f32; 3] {
+    let sub = |p: [f32; 3], q: [f32; 3]| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+    let dot = |p: [f32; 3], q: [f32; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let at = |o: [f32; 3], d: [f32; 3], k: f32| [o[0] + d[0] * k, o[1] + d[1] * k, o[2] + d[2] * k];
+    let [a, b, c] = *t;
+    let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a));
+    let (d1, d2) = (dot(ab, ap), dot(ac, ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = sub(p, b);
+    let (d3, d4) = (dot(ab, bp), dot(ac, bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return at(a, ab, d1 / (d1 - d3).max(1e-12));
+    }
+    let cp = sub(p, c);
+    let (d5, d6) = (dot(ab, cp), dot(ac, cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return at(a, ac, d2 / (d2 - d6).max(1e-12));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        return at(b, sub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-12));
+    }
+    let n = (va + vb + vc).max(1e-12);
+    at(at(a, ab, vb / n), ac, vc / n)
 }
 
 /// Möller–Trumbore: where along `a + t d` the ray meets the triangle.

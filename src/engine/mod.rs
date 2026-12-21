@@ -11,9 +11,9 @@ pub mod announcer;
 pub mod arena_checks;
 pub mod awards;
 pub mod balance;
+pub mod body;
 pub mod checks;
 pub mod combat;
-pub mod disc_sim;
 pub mod gear;
 pub mod filter;
 pub mod god;
@@ -469,6 +469,13 @@ async fn send_to(socket: &UdpSocket, v6: bool, d: &[u8], to: SocketAddr) -> std:
 
 async fn handle_datagram(socket: &UdpSocket, session: &mut Option<Session>, veil: &mut veilnet::VeilNet, from: SocketAddr, d: &[u8]) {
     let from = canonical(from);
+    // Which lobby to load, asked just before a game joins, from a port of its
+    // own: one packet back for each, no larger.
+    if let Some(p) = veilnet::lobby_answer(d, |want| xmas::on_ask(xmas::season(), want)) {
+        info!(%from, wants = d[5], granted = p[5], "lobby ask answered");
+        let _ = send_to(socket, is_v6(socket), &p, from).await;
+        return;
+    }
     // EchoCombat's own packets, on the game's socket (never game traffic).
     if let Some((kind, id)) = veilnet::parse(d) {
         // VeilNet packets carry no MAC. Only a player in this match (an

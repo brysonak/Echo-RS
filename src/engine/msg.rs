@@ -796,6 +796,35 @@ pub fn disc_velocity(p: &[u8]) -> Option<[f32; 3]> {
     (p.len() == 64).then(|| std::array::from_fn(|k| (bits_at(p, DISC_VEL_BIT + 12 * k, 12) as f32 - 1536.0) / 32.0))
 }
 
+/// The disc record's rotation (32 bits, smallest three) as (x, y, z, w), and
+/// its spin (world, rad/s): record bits 132 and 200, as in `props`.
+pub fn disc_turn(p: &[u8]) -> Option<([f32; 4], [f32; 3])> {
+    if p.len() != 64 {
+        return None;
+    }
+    let raw = bits_at(p, 192 + 132, 32);
+    let largest = (raw & 3) as usize;
+    let mut q = [0.0f32; 4];
+    for (i, k) in (0..4).filter(|&k| k != largest).enumerate() {
+        q[k] = ((raw >> (2 + 10 * i) & 1023) as f32 / 1023.0 * 2.0 - 1.0) / std::f32::consts::SQRT_2;
+    }
+    q[largest] = (1.0 - q.iter().map(|x| x * x).sum::<f32>()).max(0.0).sqrt();
+    Some((q, std::array::from_fn(|k| bits_at(p, 192 + 200 + 9 * k, 9) as f32 - 144.0)))
+}
+
+pub fn write_disc_turn(p: &mut [u8; 64], q: [f32; 4], w: [f32; 3]) {
+    let largest = (0..4).fold(0, |m, k| if q[k].abs() > q[m].abs() { k } else { m });
+    let sign = if q[largest] < 0.0 { -1.0 } else { 1.0 };
+    let mut raw = largest as u32;
+    for (i, k) in (0..4).filter(|&k| k != largest).enumerate() {
+        raw |= (((q[k] * sign * std::f32::consts::SQRT_2 + 1.0) / 2.0 * 1023.0).round().clamp(0.0, 1023.0) as u32) << (2 + 10 * i);
+    }
+    set_bits(p, 192 + 132, 32, raw);
+    for (k, x) in w.iter().enumerate() {
+        set_bits(p, 192 + 200 + 9 * k, 9, (x + 144.0).round().clamp(0.0, 511.0) as u32);
+    }
+}
+
 /// Write the disc state's velocity (m/s), and no spin (spin bits 200, 209,
 /// 218: 9 bits each, 144 = none).
 pub fn write_disc_velocity(p: &mut [u8; 64], v: [f32; 3]) {

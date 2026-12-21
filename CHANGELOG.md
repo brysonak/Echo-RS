@@ -3,12 +3,16 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
-## Unreleased
+## 0.7.9 (2026-12-21)
 
 ### Added
-- Christmas lobby (`--season xmas`, the launcher's "Christmas lobby"):
-  every lobby on the server is the christmas one, as a native server
-  running the PC christmas map plays it.
+- Christmas lobby (`--season none|ask|xmas`, `ask` by default): a player
+  whose game asks for the christmas lobby gets it, and the others in the
+  same lobby get the stock one. Everything the two share (discs, combat
+  room, quarter court) stays shared; what differs goes only to those it is
+  for. `xmas`, the launcher's "Christmas lobby for everyone", gives it to
+  every player; `none` turns it off. For its players, as a native server
+  running the PC christmas map plays it:
   - Its 36 lobby objects where they start (stock has 18), so every player
     sees them in the same place.
   - The Fury flies as in the stock lobby, on the christmas lobby's own
@@ -19,7 +23,31 @@ launcher share one version number.
     native's (the recording missed it), and it does not home on players
     or shoot at them.
   - The train's whistle every 35 to 41 s, as native's server sends it.
-  Players without the christmas map see its objects in the wrong places.
+  With `xmas`, players without the map see its objects in the wrong places.
+- Lobby combat room: the props there move when shot or caught in a blast,
+  as on a native server (a bullet's damage in m/s along its flight).
+- Lobby objects knock each other: one the Fury or a thrown object runs into
+  is moved by the server, for everyone.
+
+### Fixed
+- Lobby objects no longer jump between two places when the server takes one
+  over from a player. It now moves the object's touch generation on, as
+  native does; the player's game ignored a state sent under its own.
+- Objects the server has (lobby props and discs, the Fury, an arena disc
+  whose holder left) hit things with less shaking and jumping. They were balls
+  that never turned, so after a hit the players' games, which use the real
+  shapes, had them part in a wall, and the two pulled them back and forth.
+  Now they have the game's own shapes, turn, spin and tumble, checked
+  against recorded native bounces; the christmas room's own surfaces count
+  for its players.
+- An arena disc the server takes over stays turned, and spins, as its
+  holder last had it.
+- The Fury works again after a player bumps it: the server takes it back a
+  second later, or at once when the trigger is pressed. Its engine is heard
+  in the christmas lobby too.
+
+### Known issues
+- Lobby props the server has can still jump about after they hit something.
 
 ## 0.7.8 (2026-12-19)
 

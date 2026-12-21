@@ -46,10 +46,19 @@
 //! 190 degrees a second and its heading followed neither the controller's
 //! orientation nor its turning, so what turns it could not be worked out
 //! from one flight. Here the ship turns to face the way the controller
-//! faces. It also has no walls to bounce off (this server knows no level
-//! geometry): it slows to a stop when the trigger is released, and stops at
-//! a set distance from where it rests.
+//! faces. It bounces off the lobby's walls and knocks what it hits.
+//!
+//! ## Whose an object is
+//!
+//! A client that is granted an object simulates it from then on. Native's
+//! server takes one back (`captures/netrec-native-xmas-20261220`) by moving
+//! its touch generation on by one and going on from the client's last state,
+//! with no message: the client stops within a frame or two. A server that
+//! sends the client's own generation back is ignored by it, and the object
+//! is then in two places at once.
 
+use super::body::{self, Body, Shape, dot, len};
+use super::walls::Walls;
 use std::net::SocketAddr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -71,9 +80,49 @@ const VEL_BIT: usize = 164;
 const SPIN_BIT: usize = 200;
 
 /// The Fury's set, its entry and its controller's.
-const FURY_SET: u32 = 0xb1c7_5c04;
+pub const FURY_SET: u32 = 0xb1c7_5c04;
 const FURY: u8 = 2;
 const FURY_CONTROLLER: u8 = 3;
+/// The combat area's loose props, the ones guns push.
+const COMBAT_SET: u32 = 0xfc2b_4526;
+/// How near a blast has to come: about a loose object's size (m).
+const PROP_RADIUS: f32 = 0.1;
+/// A bullet this near a prop's centre hits it (native: hits up to 0.15 m,
+/// misses from 0.07 m on, by its shape).
+const SHOT_RADIUS: f32 = 0.13;
+/// Two objects keep this share of the speed they met at. Not measured: the
+/// walls' share.
+const KNOCK: f32 = body::RESTITUTION;
+/// How much less a knock moves the Fury than a prop.
+const FURY_GIVE: f32 = 0.25;
+/// Moved further than this in one step, an object was put there: it hit
+/// nothing on the way (m).
+const JUMP: f32 = 1.5;
+/// A Fury a player knocked (not in a hand) is the server's again after this:
+/// its script's own `transfer_to_server_start_time` and limit.
+const FURY_BACK: Duration = Duration::from_secs(1);
+/// The fastest the wire's velocity goes (m/s, each axis), less a little.
+const PROP_SPEED_MAX: f32 = 78.0;
+/// A bullet that has hit nothing is gone after this long.
+const BULLET_LIFE: Duration = Duration::from_secs(2);
+
+/// Something fired in the combat area, for the props there.
+///
+/// Native's server moves them (`captures/netrec-native-srv-1201`: nine hits
+/// on the four props): each bullet adds its damage in m/s along its flight
+/// (11.0 for a gun of 11; two in a row 22.0), when it gets there, with no
+/// spin and no gravity; the prop then drifts and bounces off the level. The
+/// recording has no blast on a prop: one pushes away from its centre by the
+/// damage it does there, the same rule, not measured.
+#[derive(Clone, Copy, Debug)]
+pub enum Shot {
+    Bullet { at: [f32; 3], velocity: [f32; 3], damage: f32 },
+    Blast { at: [f32; 3], radius: f32, damage: f32 },
+}
+
+/// A bullet on its way: where, velocity, damage, last stepped, gone at.
+type Bullet = ([f32; 3], [f32; 3], f32, Instant, Instant);
+
 /// The controller's trigger, pressed and let go (ComponentEvent symbols).
 pub const FURY_ENGINE_ON: u64 = 0x0e8c_fbe3_458f_6788;
 pub const FURY_ENGINE_OFF: u64 = 0x2ff3_0d22_8abc_7948;
@@ -88,8 +137,6 @@ const FURY_COAST_DRAG: f64 = 0.12;
 const FURY_TURN: f64 = 4.0;
 /// Let go, it keeps turning the way it was, slowing (1/s).
 const FURY_SPIN_DRAG: f64 = 0.4;
-/// How far from its resting place the ship may go (m).
-const FURY_RANGE: f64 = 30.0;
 const FURY_STOPPED: f64 = 0.02;
 const FURY_SPIN_STOPPED: f64 = 0.05;
 
@@ -97,6 +144,11 @@ const FURY_SPIN_STOPPED: f64 = 0.05;
 /// object, `d09afd15b1c75c04`). The Fury's engine: 1 from the trigger's
 /// press to its release; the clients play the engine sound and flames from it.
 pub const VAR_FURY_ENGINE: u64 = 0xbec4_d8ed_f6ac_f8f3;
+/// The same var in the christmas lobby. Its id is a CSymbol64 of a name
+/// holding the controller's net handle: stock's (0x1e) with christmas' (0xf4)
+/// in it, by `tools/gen_combat_vars.py`'s `barrier_var`, which gives all 240
+/// of the gear stations' vars from one.
+pub const VAR_FURY_ENGINE_XMAS: u64 = 0x3be3_b39d_2caf_d9ad;
 /// Set when a lobby disc is first grabbed: (set, entry, vars).
 const GRAB_VARS: [(u32, u32, &[(u64, u64)]); 3] = [
     // The main disc.
@@ -266,6 +318,8 @@ fn velocity(r: &Record) -> [f64; 3] {
 }
 
 type Record = [u8; RECORD_BYTES];
+/// Touch generations go 0..=14 (the session's grants too).
+pub const GENERATIONS: u32 = 15;
 
 fn field(r: &[u8], at: usize, n: usize) -> u32 {
     (0..n).fold(0, |v, k| v | u32::from(bit(r, at + k)) << k)
@@ -290,6 +344,17 @@ fn set_position(r: &mut Record, p: [f64; 3]) {
 fn set_velocity(r: &mut Record, v: [f64; 3]) {
     for (k, x) in v.iter().enumerate() {
         set_field(r, VEL_BIT + 12 * k, 12, (x * 32.0 + 1536.0).round().clamp(0.0, 4095.0) as u32);
+    }
+}
+
+/// World angular velocity (rad/s).
+fn spin_of(r: &Record) -> [f64; 3] {
+    [0, 1, 2].map(|k| f64::from(field(r, SPIN_BIT + 9 * k, 9)) - 144.0)
+}
+
+fn set_spin(r: &mut Record, w: [f64; 3]) {
+    for (k, w) in w.iter().enumerate() {
+        set_field(r, SPIN_BIT + 9 * k, 9, (w + 144.0).round().clamp(0.0, 511.0) as u32);
     }
 }
 
@@ -338,11 +403,6 @@ fn mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     ]
 }
 
-fn normalised(q: [f64; 4]) -> [f64; 4] {
-    let n = q.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if n < 1e-9 { [0.0, 0.0, 0.0, 1.0] } else { q.map(|x| x / n) }
-}
-
 /// World angular velocity (rad/s) that turns `a` into `b` in `dt`.
 fn angular_velocity(a: [f64; 4], b: [f64; 4], dt: f64) -> [f64; 3] {
     if dt <= 0.0 {
@@ -358,17 +418,6 @@ fn angular_velocity(a: [f64; 4], b: [f64; 4], dt: f64) -> [f64; 3] {
     }
     let angle = 2.0 * s.atan2(d[3]);
     [0, 1, 2].map(|i| d[i] / s * angle / dt)
-}
-
-/// `q` turned by world angular velocity `w` for `dt`.
-fn spun(q: [f64; 4], w: [f64; 3], dt: f64) -> [f64; 4] {
-    let n = w.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if n * dt < 1e-9 {
-        return q;
-    }
-    let half = n * dt / 2.0;
-    let s = half.sin() / n;
-    normalised(mul([w[0] * s, w[1] * s, w[2] * s, half.cos()], q))
 }
 
 /// A step from `a` towards `b` (normalised lerp, the short way round).
@@ -438,19 +487,26 @@ struct Entry {
     owner: Option<SocketAddr>,
     /// When that client last sent it.
     heard: Option<Instant>,
-    /// No client's, still moving: the server flies it (position m,
-    /// velocity m/s, last stepped), as `disc_sim`.
-    sim: Option<([f32; 3], [f32; 3], Instant)>,
+    /// No client's, still moving: the server flies it (`body`), and when it
+    /// last did.
+    sim: Option<(Body, Instant)>,
     /// Where it starts (the native server's first record of it).
     home: Record,
     /// When a client last had it, or it last moved.
     touched: Instant,
+    /// Its owner's, but out of their hand since then.
+    loose: Option<Instant>,
+    /// The generation of the client the server took it back from: what that
+    /// client still sends for a frame or two is no longer the object's state.
+    stale: Option<u32>,
+    /// Where it was at the last step (`knock`).
+    was: Option<[f32; 3]>,
 }
 
 impl Entry {
     fn new(record: Record, owner: Option<SocketAddr>) -> Self {
         let heard = owner.map(|_| Instant::now());
-        Self { record, owner, heard, sim: None, home: record, touched: Instant::now() }
+        Self { record, owner, heard, sim: None, home: record, touched: Instant::now(), loose: None, stale: None, was: None }
     }
 
     /// Back where it started, at rest. Its touch generation stays: clients
@@ -465,41 +521,65 @@ impl Entry {
     }
 
     /// No client's any more: where it was last reported, at rest, or still
-    /// moving at its last velocity in the server's physics.
+    /// moving at its last velocity in the server's physics. Under a new
+    /// touch generation, as native: see the module's notes.
     fn release(&mut self) {
         self.owner = None;
+        self.loose = None;
+        let generation = field(&self.record, 0, ASLEEP);
+        self.stale = Some(generation);
+        set_field(&mut self.record, 0, ASLEEP, (generation + 1) % GENERATIONS);
         set_bit(&mut self.record, HELD, false);
         set_bit(&mut self.record, EXCLUSIVE, false);
-        let v = velocity(&self.record).map(|x| x as f32);
-        let moving = v.iter().map(|x| x * x).sum::<f32>().sqrt() >= super::disc_sim::STILL;
-        self.sim = moving.then(|| (position(&self.record).map(|x| x as f32), v, Instant::now()));
+        let b = self.body();
+        let moving = len(b.v) >= body::STILL || len(b.w) >= 1.0;
+        self.sim = moving.then(|| (b, Instant::now()));
         if !moving {
             set_velocity(&mut self.record, [0.0; 3]);
+            set_spin(&mut self.record, [0.0; 3]);
         }
         set_bit(&mut self.record, ASLEEP, !moving);
         self.touched = Instant::now();
     }
 
+    /// Knocked: `dv` (m/s) on top of what it moves at.
+    fn push(&mut self, dv: [f32; 3], now: Instant) {
+        let (mut b, at) = self.sim.unwrap_or_else(|| (Body { v: [0.0; 3], w: [0.0; 3], ..self.body() }, now));
+        b.v = std::array::from_fn(|k| (b.v[k] + dv[k]).clamp(-PROP_SPEED_MAX, PROP_SPEED_MAX));
+        tracing::debug!(entry = entry_of(&self.record), at = ?b.p, velocity = ?b.v, "lobby prop shot");
+        self.sim = Some((b, at));
+        self.touched = now;
+        self.write(&b);
+    }
+
+    /// The object as its record has it.
+    fn body(&self) -> Body {
+        Body { p: position(&self.record).map(|x| x as f32), v: velocity(&self.record).map(|x| x as f32), q: rotation(&self.record).map(|x| x as f32), w: spin_of(&self.record).map(|x| x as f32) }
+    }
+
+    fn write(&mut self, b: &Body) {
+        set_position(&mut self.record, b.p.map(f64::from));
+        set_velocity(&mut self.record, b.v.map(f64::from));
+        set_rotation(&mut self.record, b.q.map(f64::from));
+        set_spin(&mut self.record, b.w.map(f64::from));
+        set_bit(&mut self.record, ASLEEP, !b.moving());
+    }
+
     /// One step of a released object's flight: off the lobby's surfaces,
     /// then asleep where it stops.
-    fn fly(&mut self, now: Instant) {
-        let Some((p, v, at)) = self.sim else { return };
-        let dt = now.saturating_duration_since(at).as_secs_f32();
-        let walls = super::walls::solid(super::msg::LEVEL_SOCIAL);
-        let (p, v) = super::disc_sim::step(walls, p, v, dt);
+    fn fly(&mut self, walls: Option<&Walls>, shape: &Shape, now: Instant) {
+        let Some((mut b, at)) = self.sim else { return };
+        b.fly(walls, shape, now.saturating_duration_since(at).as_secs_f32());
         // Out through a gap in the lobby's collision (a window, a doorway's
         // barrier the server has no shape for): it would fly on for ever.
-        if walls.is_some_and(|w| !w.contains(p)) {
-            tracing::debug!(entry = entry_of(&self.record), at = ?p, "lobby object left the lobby: back where it started");
+        if walls.is_some_and(|w| !w.contains(b.p)) {
+            tracing::debug!(entry = entry_of(&self.record), at = ?b.p, "lobby object left the lobby: back where it started");
             self.go_home();
             return;
         }
         self.touched = now;
-        set_position(&mut self.record, p.map(f64::from));
-        set_velocity(&mut self.record, v.map(f64::from));
-        let stopped = v == [0.0; 3];
-        set_bit(&mut self.record, ASLEEP, stopped);
-        self.sim = (!stopped).then_some((p, v, now));
+        self.write(&b);
+        self.sim = b.moving().then_some((b, now));
     }
 }
 
@@ -510,12 +590,12 @@ struct Set {
 }
 
 pub struct Props {
+    /// When `knock` last looked.
+    knocked: Option<Instant>,
     sets: Vec<Set>,
     /// Who holds the Fury's trigger down.
     pilot: Option<SocketAddr>,
     flight: Option<Flight>,
-    /// Where the Fury rests.
-    fury_home: [f64; 3],
     /// Lobby replicated vars set since the server started (sent on top of
     /// the captured full state), and whether one changed since last sent.
     vars: Vec<(u64, u64)>,
@@ -528,6 +608,10 @@ pub struct Props {
     fury_ctl: u8,
     /// The christmas lobby's cube sat and timed script events (`xmas.rs`).
     xmas: Option<Xmas>,
+    bullets: Vec<Bullet>,
+    /// Objects the server took back since `take_back`: set, entry, their new
+    /// generation.
+    back: Vec<(u32, u32, u8)>,
 }
 
 /// The christmas lobby's server-side scripts.
@@ -577,7 +661,16 @@ impl Default for Props {
 
 impl Props {
     pub fn new() -> Self {
-        Self::season(super::xmas::on())
+        Self::season(false)
+    }
+
+    /// What of the lobby only the christmas players have: their own
+    /// `b1c75c04` and the christmas scripts. The other sets, the quarter
+    /// court and the stations stay with [`Props::new`]'s, shared by everyone.
+    pub fn christmas() -> Self {
+        let mut p = Self::season(true);
+        p.sets.retain(|s| s.id == FURY_SET);
+        p
     }
 
     /// The stock lobby's objects, or (`xmas`) the christmas lobby's.
@@ -589,9 +682,161 @@ impl Props {
         let now = Instant::now();
         let (fury, fury_ctl) = if xmas { (super::xmas::FURY, super::xmas::FURY_CONTROLLER) } else { (FURY, FURY_CONTROLLER) };
         let xmas = xmas.then(|| Xmas { sat: super::xmas::CubeSat::new(now), sat_taken: false, timers: super::xmas::Timers::new(now), events: Vec::new() });
-        let mut p = Self { sets, pilot: None, flight: None, fury_home: [0.0; 3], vars: Vec::new(), vars_changed: false, qc: QuarterCourt::default(), qc_holder: None, fury, fury_ctl, xmas };
-        p.fury_home = p.entry(fury).map_or([0.0; 3], |e| position(&e.record));
-        p
+        Self { sets, pilot: None, flight: None, vars: Vec::new(), vars_changed: false, qc: QuarterCourt::default(), qc_holder: None, fury, fury_ctl, xmas, bullets: Vec::new(), back: Vec::new(), knocked: None }
+    }
+
+    /// What these objects bounce off.
+    fn walls(&self) -> Option<&'static Walls> {
+        if self.xmas.is_some() { Some(super::walls::christmas()) } else { super::walls::solid(super::msg::LEVEL_SOCIAL) }
+    }
+
+    /// The objects the server took back since the last call (set, entry,
+    /// new generation): the next grant counts on from there.
+    pub fn take_back(&mut self) -> Vec<(u32, u32, u8)> {
+        std::mem::take(&mut self.back)
+    }
+
+    /// Take back every object `which` says.
+    fn release(&mut self, which: impl Fn(u32, &Entry) -> bool) {
+        for s in &mut self.sets {
+            for e in s.entries.iter_mut().filter(|e| e.owner.is_some()) {
+                if which(s.id, e) {
+                    e.release();
+                    let n = entry_of(&e.record);
+                    tracing::debug!(set = format_args!("{:08x}", s.id), entry = n, at = ?position(&e.record), velocity = ?velocity(&e.record), "lobby object: the server's again");
+                    self.back.push((s.id, u32::from(n), field(&e.record, 0, ASLEEP) as u8));
+                }
+            }
+        }
+        if self.back.iter().any(|b| b.0 == QC_SET && b.1 == u32::from(QC_ENTRY)) && self.qc_holder.take().is_some() {
+            self.set_var(VAR_QC_HOLDER, 0xffff_ffff);
+        }
+    }
+
+    /// Objects that ran into each other since the last step: each one the
+    /// server has is knocked away, by what a player has too (that one goes
+    /// on as its player's game says).
+    fn knock(&mut self, now: Instant) {
+        struct Thing {
+            set: usize,
+            entry: usize,
+            from: [f32; 3],
+            to: Body,
+            shape: &'static Shape,
+            give: f32,
+        }
+        let dt = self.knocked.replace(now).map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32()).min(body::MAX_STEP);
+        let christmas = self.xmas.is_some();
+        let (fury, sat) = (self.fury, self.xmas.as_ref().map(|_| super::xmas::SAT));
+        let mut things = Vec::new();
+        for (set, s) in self.sets.iter_mut().enumerate() {
+            for (entry, e) in s.entries.iter_mut().enumerate() {
+                let n = entry_of(&e.record);
+                let ship = s.id == FURY_SET && n == fury;
+                let mut to = e.sim.map_or_else(|| e.body(), |s| s.0);
+                if bit(&e.record, ASLEEP) {
+                    (to.v, to.w) = ([0.0; 3], [0.0; 3]);
+                }
+                let was = e.was.replace(to.p).unwrap_or(to.p);
+                let jumped = (0..3).map(|k| (to.p[k] - was[k]).powi(2)).sum::<f32>() > JUMP * JUMP;
+                let give = match e.owner {
+                    Some(_) => 0.0,
+                    None if s.id == FURY_SET && Some(n) == sat => 0.0,
+                    None if ship => FURY_GIVE,
+                    None => 1.0,
+                };
+                things.push(Thing { set, entry, from: if jumped { to.p } else { was }, to, shape: body::shape(christmas, s.id, n), give });
+            }
+        }
+        let mut hit = Vec::new();
+        for i in 0..things.len() {
+            for j in i + 1..things.len() {
+                let (a, b) = (&things[i], &things[j]);
+                let give = a.give + b.give;
+                if give <= 0.0 || (a.from == a.to.p && b.from == b.to.p) {
+                    continue;
+                }
+                // b as a sees it: did it come within reach on the way?
+                let d0: [f32; 3] = std::array::from_fn(|k| b.from[k] - a.from[k]);
+                let go: [f32; 3] = std::array::from_fn(|k| (b.to.p[k] - a.to.p[k]) - d0[k]);
+                let (aa, bb) = (dot(go, go), dot(d0, go));
+                // Not getting nearer: resting on each other, or parting.
+                if aa <= 1e-12 || bb >= 0.0 || dot(d0, d0).sqrt() > 1.0 + aa.sqrt() {
+                    continue;
+                }
+                // How far each reaches towards the other, turned as it is.
+                let near = (-bb / aa).clamp(0.0, 1.0);
+                let line: [f32; 3] = std::array::from_fn(|k| d0[k] + go[k] * near);
+                let line = if len(line) > 0.02 { line } else { d0 };
+                let l = len(line).max(1e-6);
+                let line = line.map(|x| x / l);
+                let reach = a.to.extent(a.shape, line) + b.to.extent(b.shape, line.map(|x| -x));
+                let cc = dot(d0, d0) - reach * reach;
+                let disc = bb * bb - aa * cc;
+                if disc < 0.0 {
+                    continue;
+                }
+                // Touching already and still closing (one pushed along by a hand): now.
+                let t = if cc <= 0.0 { 0.0 } else { (-bb - disc.sqrt()) / aa };
+                if t > 1.0 {
+                    continue;
+                }
+                let n: [f32; 3] = std::array::from_fn(|k| d0[k] + go[k] * t);
+                let apart = len(n);
+                if apart < 1e-3 {
+                    continue;
+                }
+                let n = n.map(|x| x / apart);
+                // How a sees b move, against it.
+                let v: [f32; 3] = std::array::from_fn(|k| b.to.v[k] - a.to.v[k]);
+                let closing = -dot(v, n);
+                if closing <= 0.0 {
+                    continue;
+                }
+                let push = (1.0 + KNOCK) * closing / give;
+                for (x, side) in [(i, -1.0f32), (j, 1.0)] {
+                    let t0 = &mut things[x];
+                    let give = t0.give;
+                    if give <= 0.0 {
+                        continue;
+                    }
+                    let (out, met) = (n.map(|x| x * side), v.map(|x| x * side));
+                    let spin = t0.shape.tumble(met, t0.to.w, out, t0.to.extent(t0.shape, out.map(|x| -x)));
+                    for k in 0..3 {
+                        t0.to.v[k] = (t0.to.v[k] + out[k] * push * give).clamp(-PROP_SPEED_MAX, PROP_SPEED_MAX);
+                        t0.to.w[k] += spin[k] * give;
+                        // From where they met, not from inside each other.
+                        t0.to.p[k] = t0.from[k] + (t0.to.p[k] - t0.from[k]) * t + t0.to.v[k] * dt * (1.0 - t);
+                    }
+                }
+                hit.extend([i, j]);
+            }
+        }
+        hit.sort_unstable();
+        hit.dedup();
+        let walls = self.walls();
+        for b in hit.into_iter().map(|i| &things[i]).filter(|b| b.give > 0.0) {
+            let s = &mut self.sets[b.set];
+            let e = &mut s.entries[b.entry];
+            let mut to = b.to;
+            // Not through a wall behind it: the wall has its say next step.
+            if walls.is_some_and(|w| w.blocked(b.from, to.p, 0.0)) {
+                to.p = b.from;
+            }
+            tracing::debug!(set = format_args!("{:08x}", s.id), entry = entry_of(&e.record), at = ?to.p, velocity = ?to.v, "lobby object knocked");
+            e.write(&to);
+            e.was = Some(to.p);
+            e.touched = now;
+            if b.give < 1.0 {
+                if let Some(f) = self.flight.as_mut() {
+                    f.pos = to.p.map(f64::from);
+                    f.vel = to.v.map(f64::from);
+                    f.spin = to.w.map(f64::from);
+                }
+            } else {
+                e.sim = Some((to, now));
+            }
+        }
     }
 
     /// The christmas scripts' events since the last call, for every peer.
@@ -648,11 +893,19 @@ impl Props {
                 _ => {}
             }
         }
+        self.fury_event(from, sym);
+    }
+
+    /// The Fury controller's trigger, pressed or let go.
+    pub fn fury_event(&mut self, from: SocketAddr, sym: u64) {
         match sym {
+            // Bumped, the ship is its player's: native's script gives it back.
             FURY_ENGINE_ON if self.entry(self.fury_ctl).is_some_and(|c| c.owner == Some(from)) => {
                 tracing::debug!(%from, "Fury: engine on");
                 self.pilot = Some(from);
-                self.set_var(VAR_FURY_ENGINE, 1);
+                self.set_var(self.engine_var(), 1);
+                let fury = self.fury;
+                self.release(|set, e| set == FURY_SET && entry_of(&e.record) == fury && !bit(&e.record, HELD));
             }
             FURY_ENGINE_OFF if self.pilot == Some(from) => {
                 tracing::debug!(%from, "Fury: engine off");
@@ -672,7 +925,11 @@ impl Props {
 
     fn engine_off(&mut self) {
         self.pilot = None;
-        self.set_var(VAR_FURY_ENGINE, 0);
+        self.set_var(self.engine_var(), 0);
+    }
+
+    fn engine_var(&self) -> u64 {
+        if self.xmas.is_some() { VAR_FURY_ENGINE_XMAS } else { VAR_FURY_ENGINE }
     }
 
     fn set_var(&mut self, h: u64, v: u64) {
@@ -727,6 +984,68 @@ impl Props {
         self.flight.is_some() || self.xmas.is_some() || self.sets.iter().flat_map(|s| &s.entries).any(|e| e.sim.is_some())
     }
 
+    /// A shot in the combat area: a blast pushes at once, a bullet when it
+    /// gets there (`step`).
+    pub fn shoot(&mut self, shot: Shot, now: Instant) {
+        match shot {
+            Shot::Bullet { at, velocity, damage } => {
+                let ok = at.iter().chain(&velocity).all(|x| x.is_finite()) && damage.is_finite() && damage > 0.0;
+                if ok && self.bullets.len() < 256 {
+                    self.bullets.push((at, velocity, damage, now, now + BULLET_LIFE));
+                }
+            }
+            Shot::Blast { at, radius, damage } => {
+                let reach = radius + PROP_RADIUS;
+                for e in self.combat_props() {
+                    let away: [f32; 3] = position(&e.record).map(|x| x as f32);
+                    let away: [f32; 3] = std::array::from_fn(|k| away[k] - at[k]);
+                    let d = away.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    if d >= reach {
+                        continue;
+                    }
+                    let dir = if d > 1e-3 { away.map(|x| x / d) } else { [0.0, 1.0, 0.0] };
+                    e.push(dir.map(|x| x * damage * (1.0 - d / reach)), now);
+                }
+            }
+        }
+    }
+
+    /// The combat area's props no player has.
+    fn combat_props(&mut self) -> impl Iterator<Item = &mut Entry> {
+        self.sets.iter_mut().filter(|s| s.id == COMBAT_SET).flat_map(|s| &mut s.entries).filter(|e| e.owner.is_none())
+    }
+
+    fn fly_bullets(&mut self, now: Instant) {
+        let walls = self.walls();
+        for (at, v, damage, last, end) in std::mem::take(&mut self.bullets) {
+            let dt = now.saturating_duration_since(last).as_secs_f32();
+            let go = v.map(|x| x * dt);
+            let far = go.iter().map(|x| x * x).sum::<f32>();
+            if far <= 0.0 {
+                self.bullets.push((at, v, damage, last, end));
+                continue;
+            }
+            let wall = walls.and_then(|w| w.first_hit(at, go)).map(|(t, _)| t);
+            // The first prop its path passes, on this side of the wall.
+            let reach = wall.unwrap_or(1.0);
+            let hit = self
+                .combat_props()
+                .filter_map(|e| {
+                    let p = position(&e.record).map(|x| x as f32);
+                    let t = ((0..3).map(|k| (p[k] - at[k]) * go[k]).sum::<f32>() / far).clamp(0.0, reach);
+                    let miss = (0..3).map(|k| (at[k] + go[k] * t - p[k]).powi(2)).sum::<f32>();
+                    (miss <= SHOT_RADIUS * SHOT_RADIUS).then_some((t, e))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, e)) = hit {
+                let speed = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                e.push(v.map(|x| x / speed * damage), now);
+            } else if wall.is_none() && now < end {
+                self.bullets.push((std::array::from_fn(|k| at[k] + go[k]), v, damage, now, end));
+            }
+        }
+    }
+
     /// Fly the Fury (call every server frame).
     ///
     /// Whoever holds its controller steers: the ship turns to the
@@ -736,15 +1055,25 @@ impl Props {
     pub fn step(&mut self, now: Instant) {
         self.qc_step(now);
         self.sat_step(now);
+        self.fly_bullets(now);
+        let walls = self.walls();
         // Released objects still moving (the Fury and the cube sat fly their own way).
-        let (fury, sat) = (self.fury, self.xmas.as_ref().map(|_| super::xmas::SAT));
+        let (fury, sat, christmas) = (self.fury, self.xmas.as_ref().map(|_| super::xmas::SAT), self.xmas.is_some());
         for s in &mut self.sets {
+            let id = s.id;
             let fury_set = s.id == FURY_SET;
             for e in s.entries.iter_mut().filter(|e| e.owner.is_none() && !(fury_set && (entry_of(&e.record) == fury || Some(entry_of(&e.record)) == sat))) {
-                e.fly(now);
+                e.fly(walls, body::shape(christmas, id, entry_of(&e.record)), now);
             }
         }
         self.respawn_untouched(now);
+        // The ship a player knocked is the server's again.
+        self.release(|set, e| set == FURY_SET && entry_of(&e.record) == fury && e.loose.is_some_and(|t| now.saturating_duration_since(t) >= FURY_BACK));
+        self.fly_fury(walls, now);
+        self.knock(now);
+    }
+
+    fn fly_fury(&mut self, walls: Option<&Walls>, now: Instant) {
         let held = self.entry(self.fury_ctl).filter(|c| c.owner.is_some() && bit(&c.record, HELD)).map(|c| (c.owner, rotation(&c.record)));
         // The engine stops with the hand that started it.
         if self.pilot.is_some() && held.map(|h| h.0) != Some(self.pilot) {
@@ -758,12 +1087,14 @@ impl Props {
             return;
         };
         if self.flight.is_none() {
-            if aim.is_none() {
+            let asleep = bit(&ship, ASLEEP);
+            if aim.is_none() && asleep {
                 return;
             }
-            self.flight = Some(Flight { pos: position(&ship), vel: [0.0; 3], rot: rotation(&ship), spin: [0.0; 3], stepped: now });
+            // Knocked, or a player's until now: on from there.
+            let (vel, spin) = if asleep { ([0.0; 3], [0.0; 3]) } else { (velocity(&ship), spin_of(&ship)) };
+            self.flight = Some(Flight { pos: position(&ship), vel, rot: rotation(&ship), spin, stepped: now });
         }
-        let home = self.fury_home;
         let Some(f) = self.flight.as_mut() else { return };
         let dt = now.saturating_duration_since(f.stepped).as_secs_f64().min(0.1);
         f.stepped = now;
@@ -774,7 +1105,6 @@ impl Props {
                 f.spin = angular_velocity(before, f.rot, dt);
             }
         } else {
-            f.rot = spun(f.rot, f.spin, dt);
             let k = (-dt * FURY_SPIN_DRAG).exp();
             f.spin = f.spin.map(|x| x * k);
         }
@@ -782,17 +1112,26 @@ impl Props {
         let drag = if thrust { FURY_DRAG } else { FURY_COAST_DRAG };
         for k in 0..3 {
             f.vel[k] += (push[k] - drag * f.vel[k]) * dt;
-            f.pos[k] += f.vel[k] * dt;
         }
-        // No walls here: it may not leave its range.
-        let away: [f64; 3] = [0, 1, 2].map(|k| f.pos[k] - home[k]);
-        let far = away.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if far > FURY_RANGE {
-            for k in 0..3 {
-                f.pos[k] = home[k] + away[k] / far * FURY_RANGE;
-                f.vel[k] = 0.0;
+        let shape = body::shape(self.xmas.is_some(), FURY_SET, self.fury);
+        // Steered, it turns as the hand says; coasting, as it tumbles.
+        let spin = if aim.is_some() { [0.0; 3] } else { f.spin };
+        let mut b = Body { p: f.pos.map(|x| x as f32), v: f.vel.map(|x| x as f32), q: f.rot.map(|x| x as f32), w: spin.map(|x| x as f32) };
+        b.glide(walls, shape, dt as f32);
+        let (pos, vel) = (b.p, b.v);
+        if aim.is_none() {
+            (f.rot, f.spin) = (b.q.map(f64::from), b.w.map(f64::from));
+        }
+        // Out through a gap in the lobby's collision: back where it started.
+        if walls.is_some_and(|w| !w.contains(pos)) {
+            self.flight = None;
+            let fury = self.fury;
+            if let Some(e) = self.entry_mut(fury) {
+                e.go_home();
             }
+            return;
         }
+        (f.pos, f.vel) = (pos.map(f64::from), vel.map(f64::from));
         let len = |v: &[f64; 3]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
         let stopped = aim.is_none() && len(&f.vel) < FURY_STOPPED && len(&f.spin) < FURY_SPIN_STOPPED;
         let (pos, vel, rot, spin) = if stopped { (f.pos, [0.0; 3], f.rot, [0.0; 3]) } else { (f.pos, f.vel, f.rot, f.spin) };
@@ -801,12 +1140,11 @@ impl Props {
         }
         let fury = self.fury;
         if let Some(e) = self.entry_mut(fury) {
+            e.sim = None;
             set_position(&mut e.record, pos);
             set_velocity(&mut e.record, vel);
             set_rotation(&mut e.record, rot);
-            for (k, w) in spin.iter().enumerate() {
-                set_field(&mut e.record, SPIN_BIT + 9 * k, 9, (w + 144.0).round().clamp(0.0, 511.0) as u32);
-            }
+            set_spin(&mut e.record, spin);
             set_bit(&mut e.record, ASLEEP, stopped);
         }
     }
@@ -828,7 +1166,11 @@ impl Props {
             }
             let Some(set) = self.sets.iter_mut().find(|s| s.id == id) else { return };
             match set.entries.iter_mut().find(|e| entry_of(&e.record) == entry) {
+                // Sent before its player's game saw the server take it back.
+                Some(e) if e.owner.is_none() && e.stale == Some(field(&record, 0, ASLEEP)) => {}
                 Some(e) => {
+                    e.loose = if bit(&record, HELD) { None } else { e.loose.filter(|_| e.owner == Some(from)).or(now) };
+                    e.stale = None;
                     e.record = record;
                     e.owner = Some(from);
                     e.heard = now;
@@ -917,22 +1259,13 @@ impl Props {
         if self.pilot == Some(who) {
             self.engine_off();
         }
-        for e in self.sets.iter_mut().flat_map(|s| s.entries.iter_mut()).filter(|e| e.owner == Some(who)) {
-            e.release();
-        }
+        self.release(|_, e| e.owner == Some(who));
     }
 
     /// Objects their owners stopped sending: the server sends them from
     /// here on, asleep where they were last reported.
     pub fn expire(&mut self, now: Instant) {
-        for s in &mut self.sets {
-            for e in s.entries.iter_mut().filter(|e| e.owner.is_some()) {
-                if e.heard.is_none_or(|t| now.saturating_duration_since(t) > SILENCE) {
-                    tracing::debug!(set = format_args!("{:08x}", s.id), entry = entry_of(&e.record), "lobby object: owner silent, the server sends it");
-                    e.release();
-                }
-            }
-        }
+        self.release(|_, e| e.heard.is_none_or(|t| now.saturating_duration_since(t) > SILENCE));
     }
 
     /// One message per set with the objects no client owns: `(mailbox key, body)`.
@@ -1125,7 +1458,7 @@ mod tests {
     fn the_fury_flies_where_the_controller_faces_and_stops_after() {
         let mut p = Props::new();
         let start = Instant::now();
-        let home = p.fury_home;
+        let home = position(&p.entry(FURY).expect("fury").record);
         // The controller in a hand, facing along +X (a quarter turn about Y).
         let mut c = records(&baselines()[0].2)[3];
         assert_eq!(entry_of(&c), FURY_CONTROLLER);
@@ -1168,7 +1501,7 @@ mod tests {
         p.observe(addr(), &message(&c));
         let speed = |p: &Props| p.flight.as_ref().map_or(0.0, |f| f.vel.iter().map(|x| x * x).sum::<f64>().sqrt());
         let before = speed(&p);
-        for _ in 0..(3 * 120) {
+        for _ in 0..20 {
             now += tick;
             p.step(now);
         }
@@ -1399,5 +1732,197 @@ mod tests {
             assert!(lo32_var(a) && lo32_var(b));
         }
     }
-}
 
+    /// Native's own shot at the combat area's third prop, and the next one
+    /// at it in flight (`netrec-native-srv-1201`, 97.35 s and 97.83 s): the
+    /// same speeds, and where it was half a second later.
+    #[test]
+    fn a_shot_prop_flies_as_natives() {
+        let t0 = Instant::now();
+        let mut p = Props::new();
+        let state = |p: &Props| {
+            let e = p.sets.iter().find(|s| s.id == COMBAT_SET).unwrap().entries.iter().find(|e| entry_of(&e.record) == 2).unwrap();
+            (position(&e.record), velocity(&e.record), bit(&e.record, ASLEEP))
+        };
+        let near = |a: [f64; 3], b: [f64; 3], by: f64| (0..3).all(|k| (a[k] - b[k]).abs() < by);
+        let run = |p: &mut Props, from: u64, to: u64| (from..to).step_by(8).for_each(|ms| p.step(t0 + Duration::from_millis(ms)));
+        assert!(state(&p).2 && !p.active());
+        p.shoot(Shot::Bullet { at: [41.104, 1.029, -23.607], velocity: [-5.03, 4.402, -129.828], damage: 11.0 }, t0);
+        run(&mut p, 0, 16);
+        assert!(state(&p).2, "the bullet is still on its way");
+        run(&mut p, 16, 56);
+        let (_, v, asleep) = state(&p);
+        assert!(!asleep && near(v, [-0.44, 0.38, -11.0], 0.05), "{v:?}");
+        assert!(p.active(), "sent at the fast rate");
+        run(&mut p, 56, 480);
+        p.shoot(Shot::Bullet { at: [41.096, 1.028, -23.609], velocity: [-7.539, 3.677, -129.729], damage: 11.0 }, t0 + Duration::from_millis(480));
+        run(&mut p, 480, 584);
+        let (at, v, _) = state(&p);
+        assert!(near(v, [-1.06, 0.69, -21.97], 0.05), "{v:?}");
+        assert!(near(at, [40.63, 1.37, -33.2], 1.2), "{at:?}");
+        // The others lie where they were; a miss moves nothing.
+        assert_eq!(p.sets.iter().find(|s| s.id == COMBAT_SET).unwrap().entries.iter().filter(|e| e.sim.is_some()).count(), 1);
+        let mut q = Props::new();
+        q.shoot(Shot::Bullet { at: [41.104, 1.329, -23.607], velocity: [0.0, 0.0, -130.0], damage: 11.0 }, t0);
+        run(&mut q, 0, 400);
+        assert!(!q.active());
+    }
+
+    #[test]
+    fn a_blast_pushes_props_away() {
+        let now = Instant::now();
+        let mut p = Props::new();
+        // 0.12 m from the fourth prop (45.6, 2.33, -24.7), as a player's COMET (2026-12-21).
+        p.shoot(Shot::Blast { at: [45.509, 2.259, -24.696], radius: 0.9, damage: 21.0 }, now);
+        let set = p.sets.iter().find(|s| s.id == COMBAT_SET).unwrap();
+        let v: Vec<[f64; 3]> = set.entries.iter().map(|e| velocity(&e.record)).collect();
+        assert!(v[3][0] > 10.0 && v[3][1] > 5.0, "{v:?}");
+        assert_eq!(v[..3], [[0.0; 3]; 3], "out of its reach");
+        for k in 1..400 {
+            p.step(now + Duration::from_millis(k * 8));
+        }
+        let set = p.sets.iter().find(|s| s.id == COMBAT_SET).unwrap();
+        let at = position(&set.entries[3].record).map(|x| x as f32);
+        assert!(super::super::walls::solid(super::super::msg::LEVEL_SOCIAL).unwrap().contains(at), "still in the lobby: {at:?}");
+    }
+
+    fn at(p: &Props, set: u32, n: u8) -> &Entry {
+        p.sets.iter().find(|s| s.id == set).unwrap().entries.iter().find(|e| entry_of(&e.record) == n).unwrap()
+    }
+
+    /// Native (netrec-native-xmas-20261220): taken back, an object goes on
+    /// from its player's last state under the next generation, and what
+    /// that player's game still sends for a frame changes nothing. Its next
+    /// grant, a generation on, is theirs again.
+    #[test]
+    fn an_object_taken_back_has_a_new_generation() {
+        let mut p = Props::new();
+        let mut r = at(&p, FURY_SET, 0).record;
+        set_field(&mut r, 0, ASLEEP, 3);
+        set_bit(&mut r, ASLEEP, false);
+        set_velocity(&mut r, [1.0, 0.0, 0.0]);
+        p.observe(addr(), &message(&r));
+        assert!(p.take_back().is_empty());
+        p.expire(Instant::now() + SILENCE + Duration::from_millis(100));
+        assert_eq!(p.take_back(), [(FURY_SET, 0, 4)]);
+        let e = at(&p, FURY_SET, 0);
+        assert_eq!((field(&e.record, 0, ASLEEP), velocity(&e.record)), (4, [1.0, 0.0, 0.0]));
+        p.observe(addr(), &message(&r));
+        assert!(at(&p, FURY_SET, 0).owner.is_none(), "a late record of the old owner");
+        set_field(&mut r, 0, ASLEEP, 5);
+        p.observe(addr(), &message(&r));
+        assert_eq!(at(&p, FURY_SET, 0).owner, Some(addr()));
+    }
+
+    /// The Fury a player bumped comes back to the server after a second,
+    /// still moving, and at once when the trigger is pressed: the engine works.
+    #[test]
+    fn a_bumped_fury_is_the_servers_again() {
+        for (mut p, var) in [(Props::new(), VAR_FURY_ENGINE), (Props::christmas(), VAR_FURY_ENGINE_XMAS)] {
+            let (fury, ctl) = (p.fury, p.fury_ctl);
+            let mut ship = at(&p, FURY_SET, fury).record;
+            set_field(&mut ship, 0, ASLEEP, 1);
+            set_bit(&mut ship, ASLEEP, false);
+            set_velocity(&mut ship, [0.0, 0.5, 0.0]);
+            p.observe(addr(), &message(&ship));
+            let t = Instant::now();
+            p.step(t + Duration::from_millis(500));
+            assert!(at(&p, FURY_SET, fury).owner.is_some());
+            p.step(t + Duration::from_millis(1100));
+            assert!(at(&p, FURY_SET, fury).owner.is_none());
+            assert!(p.flight.as_ref().is_some_and(|f| f.vel[1] > 0.4), "it drifts on");
+            // Bumped again, then flown.
+            set_field(&mut ship, 0, ASLEEP, 3);
+            p.observe(addr(), &message(&ship));
+            let mut c = at(&p, FURY_SET, ctl).record;
+            set_bit(&mut c, HELD, true);
+            p.observe(addr(), &message(&c));
+            p.fury_event(addr(), FURY_ENGINE_ON);
+            assert!(at(&p, FURY_SET, fury).owner.is_none());
+            assert_eq!(p.vars().0, [(var, 1)]);
+            assert_eq!(p.take_back(), [(FURY_SET, u32::from(fury), 2), (FURY_SET, u32::from(fury), 4)]);
+        }
+    }
+
+    /// Thrust at a wall for ten seconds, let go and taken again: the ship
+    /// stays on its side, does not shake there, and flies off again.
+    #[test]
+    fn the_fury_stays_out_of_the_walls() {
+        for mut p in [Props::new(), Props::christmas()] {
+            let walls = p.walls().unwrap();
+            let (fury, ctl) = (p.fury, p.fury_ctl);
+            let mut c = at(&p, FURY_SET, ctl).record;
+            set_bit(&mut c, HELD, true);
+            let mut now = Instant::now();
+            let h = std::f64::consts::FRAC_1_SQRT_2;
+            // Down, up, along X.
+            for q in [[h, 0.0, 0.0, h], [-h, 0.0, 0.0, h], [0.0, h, 0.0, h]] {
+                set_rotation(&mut c, q);
+                p.observe(addr(), &message(&c));
+                p.fury_event(addr(), FURY_ENGINE_ON);
+                let mut last = position(&at(&p, FURY_SET, fury).record).map(|x| x as f32);
+                let mut turns = 0;
+                let mut dir = [0.0f64; 3];
+                for i in 0..(30 * 120) {
+                    now += Duration::from_micros(8333);
+                    p.observe(addr(), &message(&c));
+                    p.step(now);
+                    let r = at(&p, FURY_SET, fury).record;
+                    let to = position(&r).map(|x| x as f32);
+                    assert!(!walls.blocked(last, to, 0.0), "through a wall: {last:?} -> {to:?}");
+                    last = to;
+                    let v = velocity(&r);
+                    if i > 25 * 120 && (0..3).map(|k| v[k] * dir[k]).sum::<f64>() < 0.0 {
+                        turns += 1;
+                    }
+                    dir = v;
+                }
+                assert!(turns < 40, "it shakes: {turns} turns in 5 s at {last:?}");
+                p.fury_event(addr(), FURY_ENGINE_OFF);
+            }
+        }
+    }
+
+    /// The ship runs into a prop: the server moves the prop, smoothly, and
+    /// it is the server's own state all along. A player's object does the same.
+    #[test]
+    fn an_object_run_into_is_knocked_along() {
+        for players in [false, true] {
+            let mut p = Props::christmas();
+            let fury = p.fury;
+            // Well clear of everything: a prop in the way of the ship.
+            let mid = [-8.0, 1.5, 1.0];
+            let target = p.sets[0].entries.iter().map(|e| entry_of(&e.record)).find(|&n| n != fury && n != p.fury_ctl && n != super::super::xmas::SAT).unwrap();
+            for e in &mut p.sets[0].entries {
+                let n = entry_of(&e.record);
+                if n == target {
+                    set_position(&mut e.record, mid);
+                } else if n == fury {
+                    set_position(&mut e.record, [mid[0] - 0.6, mid[1], mid[2]]);
+                    set_velocity(&mut e.record, [1.0, 0.0, 0.0]);
+                    set_bit(&mut e.record, ASLEEP, false);
+                }
+            }
+            let mut ship = at(&p, FURY_SET, fury).record;
+            let t0 = Instant::now();
+            let mut last = mid;
+            for i in 1..=180 {
+                let now = t0 + Duration::from_micros(8333 * i);
+                if players {
+                    // The player's game flies it on through.
+                    set_bit(&mut ship, HELD, true);
+                    set_position(&mut ship, [mid[0] - 0.6 + 0.008_333 * i as f64, mid[1], mid[2]]);
+                    p.observe(addr(), &message(&ship));
+                }
+                p.step(now);
+                let r = at(&p, FURY_SET, target).record;
+                let to = position(&r);
+                assert!((0..3).all(|k| (to[k] - last[k]).abs() < 0.03), "a jump: {last:?} -> {to:?}");
+                last = to;
+            }
+            let v = velocity(&at(&p, FURY_SET, target).record);
+            assert!(v[0] > 0.8 && last[0] - mid[0] > 0.5, "{players}: {v:?} {last:?}");
+            assert!(at(&p, FURY_SET, target).owner.is_none() && !bit(&at(&p, FURY_SET, target).record, ASLEEP));
+        }
+    }
+}

@@ -187,10 +187,11 @@ struct Args {
     /// fifth share their team's five spawn points.
     #[arg(long, env = "ERS_ALLOW_8V8", value_parser = clap::builder::BoolishValueParser::new())]
     allow_8v8: bool,
-    /// A seasonal lobby for every lobby on this server: `xmas` (the
-    /// christmas lobby's objects, cube sat and train; players without the
-    /// christmas map see its objects in the wrong places), or `none`.
-    #[arg(long, env = "ERS_SEASON", default_value = "none", value_parser = ["none", "xmas"])]
+    /// The christmas lobby (its objects, cube sat and train): `ask`, for the
+    /// players whose game has the map and asks for it, beside stock players in
+    /// the same lobby; `xmas`, for everyone (games with the map that cannot
+    /// ask; stock games see its objects in the wrong places); `none`.
+    #[arg(long, env = "ERS_SEASON", default_value = "ask", value_parser = ["none", "ask", "xmas"])]
     season: String,
     /// Players whose voice no one hears, by platform id (`OVR_ORG-123`,
     /// comma-separated). `mute ID` / `unmute ID` on stdin change it live.
@@ -496,9 +497,11 @@ async fn main() -> Result<()> {
     }
     engine::session::set_frame_hz(args.frame_hz);
     engine::session::set_allow_8v8(args.allow_8v8);
-    engine::xmas::set_on(args.season == "xmas");
-    if engine::xmas::on() {
-        info!("season: christmas lobby (every lobby on this server)");
+    engine::xmas::set_season(engine::xmas::season_from(&args.season));
+    match engine::xmas::season() {
+        engine::xmas::Season::None => {}
+        engine::xmas::Season::Ask => info!("season: christmas lobby for the players who ask for it"),
+        engine::xmas::Season::All => info!("season: christmas lobby for everyone (every lobby on this server)"),
     }
     for id in args.muted.iter().filter(|s| !s.trim().is_empty()) {
         match engine::session::set_server_mute(id, true) {

@@ -63,9 +63,13 @@ LEVELS = {
     # off it; blasts in its combat room stop at it): solid only.
     "lobby": ["mpl_lobby_b2", "mpl_lobby_b_arena", "mpl_lobby_b_combat"],
 }
+# The christmas lobby's main room, from its map package (argument 2: the
+# `overlay/pkg/rad15/win10` folder of mpl_lobby_b2.kfclvl, unzipped); it is
+# named by its alias there. The wings are the stock lobby's.
+XMAS_ROOM = 0x41AED057D16A1544
 ALL_BODIES = {"arena"}
 # Written without the combat_ prefix.
-PLAIN = {"arena", "arena_solid", "lobby"}
+PLAIN = {"arena", "arena_solid", "lobby", "lobby_xmas"}
 
 
 def rotate(q, v):
@@ -110,12 +114,16 @@ def bodies(d: bytes):
 
 def main() -> None:
     m = echopkg.Manifest(Path(sys.argv[1]), "48037dc70b0ecab2")
-    for name, levels in LEVELS.items():
+    levels_of = dict(LEVELS)
+    if len(sys.argv) > 2:
+        xmas = echopkg.Manifest(Path(sys.argv[2]), "d09afd15b1c75c04")
+        levels_of = {"lobby_xmas": [XMAS_ROOM] + LEVELS["lobby"][1:]}
+    for name, levels in levels_of.items():
         out = []
         tri_total = 0
         lo, hi = [1e9] * 3, [-1e9] * 3
         for level in levels:
-            d = m.get(CPHYS, echopkg.sym(level))
+            d = xmas.get(CPHYS, level) if level == XMAS_ROOM else m.get(CPHYS, echopkg.sym(level))
             if not d:
                 continue
             for flags, q, pos, scale, verts, tris in bodies(d):

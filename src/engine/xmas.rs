@@ -1,5 +1,11 @@
-//! The christmas lobby (`--season xmas`): what native's server does there
+//! The christmas lobby (`--season ask|xmas`): what native's server does there
 //! that a client cannot do for itself.
+//!
+//! A lobby holds players of both kinds. Before it loads the level, a game that
+//! has the map asks for it (`veilnet::LOBBY_ASK`, a raw packet); once in, it
+//! says over its own connection which lobby it is in (`veilnet::LOBBY_IN`).
+//! The one object set that differs (`b1c75c04`) is kept once for each kind and
+//! never crosses over; the rest of the lobby is shared.
 //!
 //! From a native server running the PC christmas lobby (pc-xmas-8516c604
 //! `mpl_lobby_b2`, which keeps the stock level hash), recorded with
@@ -35,21 +41,53 @@
 //! Event handles are this server's own for those actors (the lobby's
 //! IdsResponse, `msg::social_handle`), not native's.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::wire::symbol::symbol;
 
-static ON: AtomicBool = AtomicBool::new(false);
-
-/// Every lobby on this server is the christmas one (`--season xmas`).
-/// Players without the christmas map see its objects in the wrong places.
-pub fn set_on(on: bool) {
-    ON.store(on, Ordering::Relaxed);
+/// Who gets the christmas lobby on this server (`--season`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Season {
+    /// Nobody.
+    None,
+    /// The players whose game asks for it (`ask`). Everyone else in the same
+    /// lobby plays the stock one; the default.
+    Ask,
+    /// Everyone but those whose game says it is in the stock lobby (`xmas`):
+    /// for games that have the christmas map but cannot ask.
+    All,
 }
 
-pub fn on() -> bool {
-    ON.load(Ordering::Relaxed)
+static SEASON: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_season(s: Season) {
+    SEASON.store(s as u8, Ordering::Relaxed);
+}
+
+pub fn season() -> Season {
+    match SEASON.load(Ordering::Relaxed) {
+        1 => Season::Ask,
+        2 => Season::All,
+        _ => Season::None,
+    }
+}
+
+pub fn season_from(name: &str) -> Season {
+    match name {
+        "xmas" => Season::All,
+        "ask" => Season::Ask,
+        _ => Season::None,
+    }
+}
+
+/// `veilnet::LOBBY_ASK`'s wish and `LOBBY_ANSWER`'s grant: the christmas lobby.
+pub const WANT_XMAS: u8 = 1;
+/// A game about to load its lobby asks which one it may have: what it is
+/// granted. It is only an answer: which lobby a player is in, its game says
+/// over its own connection (`veilnet::LOBBY_IN`).
+pub fn on_ask(season: Season, want: u8) -> u8 {
+    if season == Season::None { 0 } else { want & WANT_XMAS }
 }
 
 /// The lobby set's entries that differ from stock.
@@ -309,5 +347,24 @@ mod tests {
         assert!((17..=25).contains(&respawn), "{respawn}");
         assert!((5..=12).contains(&vo), "{vo}");
         assert!((2..=3).contains(&whistle), "{whistle}");
+    }
+
+    /// Who is granted the christmas lobby.
+    #[test]
+    fn a_game_asks_for_its_lobby() {
+        use super::super::veilnet::{LOBBY_ANSWER, LOBBY_ASK, PACKET_LEN, lobby_answer, packet};
+        let mut ask = packet(LOBBY_ASK, 0x1234_5678);
+        ask[5] = WANT_XMAS;
+        let answer = |s: Season, d: &[u8]| lobby_answer(d, |w| on_ask(s, w));
+        let a = answer(Season::None, &ask).unwrap();
+        assert_eq!((a[4], a[5], &a[8..12]), (LOBBY_ANSWER, 0, &ask[8..12]), "refused, but answered at once");
+        assert_eq!(a.len(), PACKET_LEN);
+        assert_eq!(answer(Season::Ask, &ask).unwrap()[5], WANT_XMAS);
+        assert_eq!(answer(Season::All, &ask).unwrap()[5], WANT_XMAS);
+        ask[5] = 0;
+        assert_eq!(answer(Season::All, &ask).unwrap()[5], 0, "only what it asks for");
+        assert!(answer(Season::Ask, &packet(b'H', 0)).is_none(), "other packets are EchoCombat's");
+        assert!(answer(Season::Ask, &ask[..15]).is_none());
+        assert_eq!([season_from("ask"), season_from("xmas"), season_from("none")], [Season::Ask, Season::All, Season::None]);
     }
 }

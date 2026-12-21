@@ -144,6 +144,7 @@ const MARK_ROCKET: [u8; 8] = [0x8d, 0xa7, 0xeb, 0x67, 0xbd, 0x59, 0x0f, 0x11];
 const MARK_SCOUT: [u8; 8] = [0xe7, 0xda, 0xbe, 0xe8, 0x48, 0x77, 0x82, 0x03];
 /// `GameFireGun` byte 0: the weapon that fired (COMET 0x1e, METEOR 0x2d).
 const GUN_SCOUT: u8 = 0x1e;
+const GUN_ROCKET: u8 = 0x2d;
 /// `DamageableHealthBroadcast` damage kinds (u32 at 20): explosions 4, ordnance 2.
 const HURT_EXPLOSION: u32 = 4;
 /// A shot's body part for the head (`multiplier`'s markers).
@@ -985,6 +986,9 @@ pub struct Gear {
     shot_dir: Option<[f32; 3]>,
     /// Each player's health as the server last broadcast it.
     lives: HashMap<SocketAddr, Life>,
+    /// What players in the combat area fired since the session last took it,
+    /// for the lobby's loose props (`props::Props::shoot`).
+    pub prop_shots: Vec<super::props::Shot>,
     /// Shots by explosion id: (weapon byte, projectile damage), from `GameFireGun`.
     shots: HashMap<[u8; 8], (u8, f32)>,
     /// DRONE hits the server found from a shooter's shots (drone, shooter):
@@ -1105,6 +1109,7 @@ impl Gear {
             bubble_owner: HashMap::new(),
             shot_dir: None,
             lives: HashMap::new(),
+            prop_shots: Vec::new(),
             shots: HashMap::new(),
             drone_rays: HashMap::new(),
             drains: Vec::new(),
@@ -2521,7 +2526,12 @@ impl Gear {
                     if self.shots.len() > 256 {
                         self.shots.clear();
                     }
-                    self.shots.insert(arr8(d, 56), (d[0], f32::from_le_bytes(d[48..52].try_into().expect("4"))));
+                    let damage = f32::from_le_bytes(d[48..52].try_into().expect("4"));
+                    self.shots.insert(arr8(d, 56), (d[0], damage));
+                    // METEOR and COMET push with their blast instead.
+                    if !self.in_match && self.in_combat(&from) && !matches!(d[0], GUN_SCOUT | GUN_ROCKET) {
+                        self.prop_shots.push(super::props::Shot::Bullet { at: f3(d, 20), velocity: f3(d, 36), damage });
+                    }
                 }
                 let mut v = vec![out(To::Others, ty, d)];
                 if d.len() == 64 {
@@ -2748,6 +2758,9 @@ impl Gear {
                 } else {
                     (1.0, MARK_ROCKET, Box::new(|_| 0.0))
                 };
+                if !self.in_match && self.in_combat(&from) && damage(0.0) > 0.0 {
+                    self.prop_shots.push(super::props::Shot::Blast { at, radius, damage: damage(0.0) });
+                }
                 // A rocket's blast reaches each body part's surface
                 // (`ROCKET_PART_RADIUS`); a COMET's as before.
                 let body = if comet || kind != EX_ROCKET { BODY_RADIUS } else { ROCKET_PART_RADIUS };

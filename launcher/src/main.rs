@@ -175,7 +175,7 @@ struct Setup {
     /// Up to 8 players a team instead of 5 (`--allow-8v8`).
     #[serde(default)]
     allow_8v8: bool,
-    /// Every lobby is the christmas lobby (`--season xmas`).
+    /// The christmas lobby for everyone, not only those who ask (`--season xmas`).
     #[serde(default)]
     xmas_lobby: bool,
     /// Start the launcher (and its servers, to the tray) when Windows starts.
@@ -1987,7 +1987,7 @@ impl App {
                 opt(ui, &mut s.echocombat, "EchoCombat", "Answers the EchoCombat mod. Off, players with the mod get stock Combat: its new gear is hidden.");
                 opt(ui, &mut s.event_drive, "Faster player updates", "Sends other players' movement as it arrives instead of waiting for the next game frame: about half the delay, and more even. Each player gets about 40% more packets.");
                 opt(ui, &mut s.allow_8v8, "Allow 8v8", "Up to 8 players a team instead of 5. The 6th to 8th share their team's five spawn points, and the in-game scoreboard may only list five a team.");
-                opt(ui, &mut s.xmas_lobby, "Christmas lobby", "Every lobby on these servers is the christmas lobby: its cube sat, train and Fury are the server's, so every player sees the same. Players without the christmas map see its objects in the wrong places.");
+                opt(ui, &mut s.xmas_lobby, "Christmas lobby for everyone", "Off, players whose game asks for the christmas lobby get it, and the others in the same lobby get the stock one. On, everyone is taken to have the christmas map, for games that have it but cannot ask: players without it see its objects in the wrong places.");
                 opt(ui, &mut s.debug_log, "Debug logging", "Logs everything: every grab, shot, explosion, gear use, ping and packet summary. Off, the log keeps to what matters: players joining and leaving, matches, goals, kills, the backend and errors. Only for tracking down a problem: it fills the log fast.");
                 ui.add_space(4.0);
                 ui.label(RichText::new("Cheat checks").strong());

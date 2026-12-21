@@ -28,6 +28,14 @@ use tracing::{debug, info};
 use uuid::Uuid;
 
 pub const PACKET_LEN: usize = 16;
+/// Which lobby a game may load, asked before it loads one (raw, from any
+/// port: `id` is the asker's token, the byte after the type its wishes,
+/// `xmas::WANT_XMAS`), and the answer: the same token, what it is granted. A
+/// server that never answers has only the stock lobby.
+pub const LOBBY_ASK: u8 = b'X';
+pub const LOBBY_ANSWER: u8 = b'Y';
+/// Over the game connection: the lobby this game loaded (`id` 1 christmas, 0 stock).
+pub const LOBBY_IN: u8 = b'S';
 const MAGIC: u32 = 0x4c56_4345; // "ECVL"
 const MAGIC2: u32 = 0x4c49_4556; // "VEIL"
 
@@ -99,6 +107,16 @@ pub fn parse(d: &[u8]) -> Option<(u8, u32)> {
     }
     let u = |i: usize| u32::from_le_bytes(d[i..i + 4].try_into().expect("4"));
     (u(0) == MAGIC && u(12) == MAGIC2).then(|| (d[4], u(8)))
+}
+
+/// The answer to a [`LOBBY_ASK`], if `d` is one.
+pub fn lobby_answer(d: &[u8], grant: impl FnOnce(u8) -> u8) -> Option<[u8; PACKET_LEN]> {
+    let (kind, token) = parse(d)?;
+    (kind == LOBBY_ASK).then(|| {
+        let mut p = packet(LOBBY_ANSWER, token);
+        p[5] = grant(d[5]);
+        p
+    })
 }
 
 pub fn packet(kind: u8, id: u32) -> [u8; PACKET_LEN] {
