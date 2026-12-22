@@ -3,7 +3,7 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
-## Unreleased
+## 0.8.0 (2026-12-22)
 
 ### Fixed
 - The christmas cube sat flies as native's does. It follows the level's own
