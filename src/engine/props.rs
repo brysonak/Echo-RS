@@ -7,7 +7,8 @@
 //!
 //! | bits | |
 //! |---|---|
-//! | 0..8 | touch generation (the grant's low nibble) |
+//! | 0..4 | touch generation (the grant's low nibble) |
+//! | 4..8 | how often the server has put it back where it starts |
 //! | 8 | asleep |
 //! | 9 | held in a hand |
 //! | 10 | held exclusively |
@@ -19,11 +20,10 @@
 //! is granted an object sends its record itself from then on, and keeps
 //! sending it after letting go.
 //!
-//! This server cannot simulate them, but it can say where they are: the
-//! recorded resting places until somebody takes an object, then, once that
-//! player has left, the last record they sent, put to sleep. Without it a
-//! player who joined later saw every object where it started, and an object
-//! whose owner had left was in a different place for everyone.
+//! This server does the same: every object is a body with the game's own
+//! hull (its size), turned as its record says (`body.rs`), at its recorded
+//! resting place until somebody takes it, and flown on, off the level and
+//! the other objects, once no player has it.
 //!
 //! More of the record (same recording):
 //!
@@ -56,6 +56,14 @@
 //! with no message: the client stops within a frame or two. A server that
 //! sends the client's own generation back is ignored by it, and the object
 //! is then in two places at once.
+//!
+//! What a client still sends of an object that is another's by then, or the
+//! server's again, is neither used nor passed on ([`Props::accepts`]): under
+//! the same generation it would pull everyone's object back.
+//!
+//! An object the server puts back where it starts (a snowball at the cube
+//! sat's stop, `xmas.rs`) counts bits 4..8 on by one, awake for a second:
+//! native's client then moves it there at once instead of gliding.
 
 use super::body::{self, Body, Shape, dot, len};
 use super::walls::Walls;
@@ -68,6 +76,9 @@ const RECORD_BITS: usize = 284;
 const RECORD_BYTES: usize = RECORD_BITS.div_ceil(8);
 /// The count word is 80 per record.
 const COUNT_UNIT: u32 = 80;
+/// Bits 0..4: the touch generation. 4..8: the times it was put home.
+const GEN_BITS: usize = 4;
+const PUT_BIT: usize = 4;
 const ASLEEP: usize = 8;
 const HELD: usize = 9;
 const EXCLUSIVE: usize = 10;
@@ -93,14 +104,27 @@ const SHOT_RADIUS: f32 = 0.13;
 /// Two objects keep this share of the speed they met at. Not measured: the
 /// walls' share.
 const KNOCK: f32 = body::RESTITUTION;
-/// How much less a knock moves the Fury than a prop.
-const FURY_GIVE: f32 = 0.25;
 /// Moved further than this in one step, an object was put there: it hit
 /// nothing on the way (m).
 const JUMP: f32 = 1.5;
 /// A Fury a player knocked (not in a hand) is the server's again after this:
 /// its script's own `transfer_to_server_start_time` and limit.
 const FURY_BACK: Duration = Duration::from_secs(1);
+/// A snowball let go of this long ago is the server's to bring back, even if
+/// it never came to rest. Native leaves one its player's game still has where
+/// it is, for good; then the sat's stop stays empty.
+const BALL_LOOSE: Duration = Duration::from_secs(5);
+/// An object put back where it starts is awake this long (native).
+const HOME_AWAKE: Duration = Duration::from_secs(1);
+/// The lobby disc, in the one set the stock and christmas lobbies do not
+/// share: the same object, in the same place, in both.
+pub const SHARED_ENTRY: u32 = 0;
+/// An object whose state just changed goes out with this many sends in a
+/// row, moving or not: they may be lost.
+const FRESH: u8 = 8;
+/// The most objects in one message: with its frame's own bytes it has to fit
+/// one packet (`transport::MAX_CHUNK`), beside a few small ones.
+const MESSAGE_MAX: usize = 28;
 /// The fastest the wire's velocity goes (m/s, each axis), less a little.
 const PROP_SPEED_MAX: f32 = 78.0;
 /// A bullet that has hit nothing is gone after this long.
@@ -317,7 +341,7 @@ fn velocity(r: &Record) -> [f64; 3] {
     [0, 1, 2].map(|k| (f64::from(field(r, VEL_BIT + 12 * k, 12)) - 1536.0) / 32.0)
 }
 
-type Record = [u8; RECORD_BYTES];
+pub type Record = [u8; RECORD_BYTES];
 /// Touch generations go 0..=14 (the session's grants too).
 pub const GENERATIONS: u32 = 15;
 
@@ -404,7 +428,7 @@ fn mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
 }
 
 /// World angular velocity (rad/s) that turns `a` into `b` in `dt`.
-fn angular_velocity(a: [f64; 4], b: [f64; 4], dt: f64) -> [f64; 3] {
+pub fn angular_velocity(a: [f64; 4], b: [f64; 4], dt: f64) -> [f64; 3] {
     if dt <= 0.0 {
         return [0.0; 3];
     }
@@ -421,7 +445,7 @@ fn angular_velocity(a: [f64; 4], b: [f64; 4], dt: f64) -> [f64; 3] {
 }
 
 /// A step from `a` towards `b` (normalised lerp, the short way round).
-fn turn(a: [f64; 4], b: [f64; 4], k: f64) -> [f64; 4] {
+pub fn turn(a: [f64; 4], b: [f64; 4], k: f64) -> [f64; 4] {
     let dot: f64 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
     let s = if dot < 0.0 { -1.0 } else { 1.0 };
     let mut q = [0, 1, 2, 3].map(|i| a[i] + (b[i] * s - a[i]) * k);
@@ -445,6 +469,11 @@ struct Flight {
     stepped: Instant,
 }
 
+/// The object as a record has it.
+fn body_of(r: &Record) -> Body {
+    Body { p: position(r).map(|x| x as f32), v: velocity(r).map(|x| x as f32), q: rotation(r).map(|x| x as f32), w: spin_of(r).map(|x| x as f32) }
+}
+
 fn bit(d: &[u8], i: usize) -> bool {
     d[i >> 3] >> (i & 7) & 1 == 1
 }
@@ -457,12 +486,32 @@ fn set_bit(d: &mut [u8], i: usize, v: bool) {
     }
 }
 
-fn entry_of(r: &Record) -> u8 {
+pub fn entry_of(r: &Record) -> u8 {
     (0..ENTRY_BITS).fold(0, |v, k| v | u8::from(bit(r, ENTRY_BIT + k)) << k)
 }
 
+/// Its touch generation.
+pub fn generation_of(r: &Record) -> u8 {
+    field(r, 0, GEN_BITS) as u8
+}
+
+/// A message of `records` with `head`'s owner, set and time.
+pub fn message_of(head: &[u8], records: &[Record]) -> Vec<u8> {
+    let mut b = vec![0u8; (HEAD * 8 + records.len() * RECORD_BITS).div_ceil(64) * 8];
+    b[..16].copy_from_slice(&head[..16]);
+    b[16..20].copy_from_slice(&(records.len() as u32 * COUNT_UNIT).to_le_bytes());
+    for (i, r) in records.iter().enumerate() {
+        for k in 0..RECORD_BITS {
+            if bit(r, k) {
+                set_bit(&mut b, HEAD * 8 + i * RECORD_BITS + k, true);
+            }
+        }
+    }
+    b
+}
+
 /// The records of one message (any owner), or none if it is not well formed.
-fn records(d: &[u8]) -> Vec<Record> {
+pub fn records(d: &[u8]) -> Vec<Record> {
     if d.len() < HEAD {
         return Vec::new();
     }
@@ -501,34 +550,52 @@ struct Entry {
     stale: Option<u32>,
     /// Where it was at the last step (`knock`).
     was: Option<[f32; 3]>,
+    /// Put back where it starts: asleep from then on.
+    awake_until: Option<Instant>,
+    /// Sends left that carry it whether or not it moves.
+    fresh: u8,
 }
 
 impl Entry {
     fn new(record: Record, owner: Option<SocketAddr>) -> Self {
         let heard = owner.map(|_| Instant::now());
-        Self { record, owner, heard, sim: None, home: record, touched: Instant::now(), loose: None, stale: None, was: None }
+        Self { record, owner, heard, sim: None, home: record, touched: Instant::now(), loose: None, stale: None, was: None, awake_until: None, fresh: 0 }
     }
 
-    /// Back where it started, at rest. Its touch generation stays: clients
-    /// count grants on from it.
-    fn go_home(&mut self) {
-        let generation = field(&self.record, 0, ASLEEP);
+    /// Back where it started. Its touch generation stays: clients count
+    /// grants on from it.
+    fn go_home(&mut self, now: Instant) {
+        let (generation, put) = (field(&self.record, 0, GEN_BITS), field(&self.record, PUT_BIT, 4));
         self.record = self.home;
-        set_field(&mut self.record, 0, ASLEEP, generation);
-        set_bit(&mut self.record, ASLEEP, true);
+        set_field(&mut self.record, 0, GEN_BITS, generation);
+        set_field(&mut self.record, PUT_BIT, 4, (put + 1) & 15);
+        set_bit(&mut self.record, ASLEEP, false);
         self.sim = None;
-        self.touched = Instant::now();
+        self.was = None;
+        self.awake_until = Some(now + HOME_AWAKE);
+        self.touched = now;
+        self.fresh = FRESH;
+    }
+
+    fn at_home(&self) -> bool {
+        let (a, b) = (position(&self.record), position(&self.home));
+        self.sim.is_none() && (0..3).all(|k| (a[k] - b[k]).abs() < 0.005)
     }
 
     /// No client's any more: where it was last reported, at rest, or still
     /// moving at its last velocity in the server's physics. Under a new
     /// touch generation, as native: see the module's notes.
     fn release(&mut self) {
+        let generation = field(&self.record, 0, GEN_BITS);
+        self.release_as((generation + 1) % GENERATIONS);
+    }
+
+    /// The same under `generation`.
+    fn release_as(&mut self, generation: u32) {
         self.owner = None;
         self.loose = None;
-        let generation = field(&self.record, 0, ASLEEP);
-        self.stale = Some(generation);
-        set_field(&mut self.record, 0, ASLEEP, (generation + 1) % GENERATIONS);
+        self.stale = Some(field(&self.record, 0, GEN_BITS));
+        set_field(&mut self.record, 0, GEN_BITS, generation);
         set_bit(&mut self.record, HELD, false);
         set_bit(&mut self.record, EXCLUSIVE, false);
         let b = self.body();
@@ -540,6 +607,12 @@ impl Entry {
         }
         set_bit(&mut self.record, ASLEEP, !moving);
         self.touched = Instant::now();
+        self.fresh = FRESH;
+    }
+
+    /// Something has it moving: its state goes out with every send.
+    fn moving(&self) -> bool {
+        self.sim.is_some() || !bit(&self.record, ASLEEP) && (velocity(&self.record) != [0.0; 3] || spin_of(&self.record) != [0.0; 3])
     }
 
     /// Knocked: `dv` (m/s) on top of what it moves at.
@@ -548,13 +621,14 @@ impl Entry {
         b.v = std::array::from_fn(|k| (b.v[k] + dv[k]).clamp(-PROP_SPEED_MAX, PROP_SPEED_MAX));
         tracing::debug!(entry = entry_of(&self.record), at = ?b.p, velocity = ?b.v, "lobby prop shot");
         self.sim = Some((b, at));
+        self.awake_until = None;
         self.touched = now;
         self.write(&b);
     }
 
     /// The object as its record has it.
     fn body(&self) -> Body {
-        Body { p: position(&self.record).map(|x| x as f32), v: velocity(&self.record).map(|x| x as f32), q: rotation(&self.record).map(|x| x as f32), w: spin_of(&self.record).map(|x| x as f32) }
+        body_of(&self.record)
     }
 
     fn write(&mut self, b: &Body) {
@@ -568,18 +642,26 @@ impl Entry {
     /// One step of a released object's flight: off the lobby's surfaces,
     /// then asleep where it stops.
     fn fly(&mut self, walls: Option<&Walls>, shape: &Shape, now: Instant) {
+        if self.awake_until.is_some_and(|t| now >= t) {
+            self.awake_until = None;
+            set_bit(&mut self.record, ASLEEP, self.sim.is_none());
+            self.fresh = FRESH;
+        }
         let Some((mut b, at)) = self.sim else { return };
         b.fly(walls, shape, now.saturating_duration_since(at).as_secs_f32());
         // Out through a gap in the lobby's collision (a window, a doorway's
         // barrier the server has no shape for): it would fly on for ever.
         if walls.is_some_and(|w| !w.contains(b.p)) {
             tracing::debug!(entry = entry_of(&self.record), at = ?b.p, "lobby object left the lobby: back where it started");
-            self.go_home();
+            self.go_home(now);
             return;
         }
         self.touched = now;
         self.write(&b);
         self.sim = b.moving().then_some((b, now));
+        if self.sim.is_none() {
+            self.fresh = FRESH;
+        }
     }
 }
 
@@ -587,6 +669,18 @@ struct Set {
     id: u32,
     key_base: u64,
     entries: Vec<Entry>,
+    /// Which sleeping object the next message starts at.
+    turn: usize,
+}
+
+/// The lobby disc as the other season's objects see it: one of their set,
+/// but the shared `Props` have it.
+#[derive(Clone, Copy)]
+pub struct Lent {
+    record: Record,
+    /// A player's: not the server's to send.
+    owned: bool,
+    fresh: bool,
 }
 
 pub struct Props {
@@ -612,6 +706,8 @@ pub struct Props {
     /// Objects the server took back since `take_back`: set, entry, their new
     /// generation.
     back: Vec<(u32, u32, u8)>,
+    /// The christmas set's: the shared disc, and where it last was.
+    lent: Option<(Lent, [f32; 3])>,
 }
 
 /// The christmas lobby's server-side scripts.
@@ -665,24 +761,29 @@ impl Props {
     }
 
     /// What of the lobby only the christmas players have: their own
-    /// `b1c75c04` and the christmas scripts. The other sets, the quarter
+    /// `b1c75c04`, but for the disc in it, and the christmas scripts. The other sets, the quarter
     /// court and the stations stay with [`Props::new`]'s, shared by everyone.
     pub fn christmas() -> Self {
         let mut p = Self::season(true);
         p.sets.retain(|s| s.id == FURY_SET);
+        for s in &mut p.sets {
+            s.entries.retain(|e| u32::from(entry_of(&e.record)) != SHARED_ENTRY);
+        }
         p
     }
 
     /// The stock lobby's objects, or (`xmas`) the christmas lobby's.
     pub fn season(xmas: bool) -> Self {
-        let sets = if xmas { xmas_baselines() } else { baselines() }
+        let sets: Vec<Set> = if xmas { xmas_baselines() } else { baselines() }
             .iter()
-            .map(|(id, key_base, d)| Set { id: *id, key_base: *key_base, entries: records(d).into_iter().map(|record| Entry::new(record, None)).collect() })
+            .map(|(id, key_base, d)| Set { id: *id, key_base: *key_base, entries: records(d).into_iter().map(|record| Entry::new(record, None)).collect(), turn: 0 })
             .collect();
         let now = Instant::now();
         let (fury, fury_ctl) = if xmas { (super::xmas::FURY, super::xmas::FURY_CONTROLLER) } else { (FURY, FURY_CONTROLLER) };
-        let xmas = xmas.then(|| Xmas { sat: super::xmas::CubeSat::new(now), sat_taken: false, timers: super::xmas::Timers::new(now), events: Vec::new() });
-        Self { sets, pilot: None, flight: None, vars: Vec::new(), vars_changed: false, qc: QuarterCourt::default(), qc_holder: None, fury, fury_ctl, xmas, bullets: Vec::new(), back: Vec::new(), knocked: None }
+        let sat = sets.iter().filter(|s| s.id == FURY_SET).flat_map(|s| &s.entries).find(|e| entry_of(&e.record) == super::xmas::SAT);
+        let rot = sat.map_or([0.0, 0.0, 0.0, 1.0], |e| rotation(&e.record));
+        let xmas = xmas.then(|| Xmas { sat: super::xmas::CubeSat::new(now, rot), sat_taken: false, timers: super::xmas::Timers::new(now), events: Vec::new() });
+        Self { sets, pilot: None, flight: None, vars: Vec::new(), vars_changed: false, qc: QuarterCourt::default(), qc_holder: None, fury, fury_ctl, xmas, bullets: Vec::new(), back: Vec::new(), knocked: None, lent: None }
     }
 
     /// What these objects bounce off.
@@ -704,7 +805,7 @@ impl Props {
                     e.release();
                     let n = entry_of(&e.record);
                     tracing::debug!(set = format_args!("{:08x}", s.id), entry = n, at = ?position(&e.record), velocity = ?velocity(&e.record), "lobby object: the server's again");
-                    self.back.push((s.id, u32::from(n), field(&e.record, 0, ASLEEP) as u8));
+                    self.back.push((s.id, u32::from(n), generation_of(&e.record)));
                 }
             }
         }
@@ -714,8 +815,10 @@ impl Props {
     }
 
     /// Objects that ran into each other since the last step: each one the
-    /// server has is knocked away, by what a player has too (that one goes
-    /// on as its player's game says).
+    /// server has is knocked away, the more the lighter it is next to the
+    /// other, by what a player has too (that one goes on as its player's game
+    /// says). One in a hand does not give, but does not bounce either: it
+    /// pushes what it meets along.
     fn knock(&mut self, now: Instant) {
         struct Thing {
             set: usize,
@@ -723,7 +826,12 @@ impl Props {
             from: [f32; 3],
             to: Body,
             shape: &'static Shape,
-            give: f32,
+            /// 1 / its weight, 0 in a hand.
+            light: f32,
+            held: bool,
+            /// The server moves it (`ship`: as the Fury flies).
+            ours: bool,
+            ship: bool,
         }
         let dt = self.knocked.replace(now).map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32()).min(body::MAX_STEP);
         let christmas = self.xmas.is_some();
@@ -739,21 +847,26 @@ impl Props {
                 }
                 let was = e.was.replace(to.p).unwrap_or(to.p);
                 let jumped = (0..3).map(|k| (to.p[k] - was[k]).powi(2)).sum::<f32>() > JUMP * JUMP;
-                let give = match e.owner {
-                    Some(_) => 0.0,
-                    None if s.id == FURY_SET && Some(n) == sat => 0.0,
-                    None if ship => FURY_GIVE,
-                    None => 1.0,
-                };
-                things.push(Thing { set, entry, from: if jumped { to.p } else { was }, to, shape: body::shape(christmas, s.id, n), give });
+                let shape = body::shape(christmas, s.id, n);
+                let held = e.owner.is_some() && bit(&e.record, HELD);
+                let ours = e.owner.is_none() && !(s.id == FURY_SET && Some(n) == sat);
+                things.push(Thing { set, entry, from: if jumped { to.p } else { was }, to, shape, light: if held { 0.0 } else { 1.0 / shape.mass }, held, ours, ship });
             }
+        }
+        if let Some((l, was)) = self.lent.as_mut() {
+            // The shared disc: it knocks what is here, and flies on as the shared objects have it.
+            let to = body_of(&l.record);
+            let from = std::mem::replace(was, to.p);
+            let jumped = (0..3).map(|k| (to.p[k] - from[k]).powi(2)).sum::<f32>() > JUMP * JUMP;
+            let held = l.owned && bit(&l.record, HELD);
+            let shape = body::shape(christmas, FURY_SET, SHARED_ENTRY as u8);
+            things.push(Thing { set: usize::MAX, entry: 0, from: if jumped { to.p } else { from }, to, shape, light: if held { 0.0 } else { 1.0 / shape.mass }, held, ours: false, ship: false });
         }
         let mut hit = Vec::new();
         for i in 0..things.len() {
             for j in i + 1..things.len() {
                 let (a, b) = (&things[i], &things[j]);
-                let give = a.give + b.give;
-                if give <= 0.0 || (a.from == a.to.p && b.from == b.to.p) {
+                if !(a.ours || b.ours) || (a.from == a.to.p && b.from == b.to.p) {
                     continue;
                 }
                 // b as a sees it: did it come within reach on the way?
@@ -793,17 +906,18 @@ impl Props {
                 if closing <= 0.0 {
                     continue;
                 }
-                let push = (1.0 + KNOCK) * closing / give;
+                let push = (1.0 + if a.held || b.held { 0.0 } else { KNOCK }) * closing / (a.light + b.light);
+                let all = a.light + b.light;
                 for (x, side) in [(i, -1.0f32), (j, 1.0)] {
                     let t0 = &mut things[x];
-                    let give = t0.give;
-                    if give <= 0.0 {
+                    if !t0.ours {
                         continue;
                     }
+                    let (gain, give) = (push * t0.light, t0.light / all);
                     let (out, met) = (n.map(|x| x * side), v.map(|x| x * side));
                     let spin = t0.shape.tumble(met, t0.to.w, out, t0.to.extent(t0.shape, out.map(|x| -x)));
                     for k in 0..3 {
-                        t0.to.v[k] = (t0.to.v[k] + out[k] * push * give).clamp(-PROP_SPEED_MAX, PROP_SPEED_MAX);
+                        t0.to.v[k] = (t0.to.v[k] + out[k] * gain).clamp(-PROP_SPEED_MAX, PROP_SPEED_MAX);
                         t0.to.w[k] += spin[k] * give;
                         // From where they met, not from inside each other.
                         t0.to.p[k] = t0.from[k] + (t0.to.p[k] - t0.from[k]) * t + t0.to.v[k] * dt * (1.0 - t);
@@ -815,7 +929,7 @@ impl Props {
         hit.sort_unstable();
         hit.dedup();
         let walls = self.walls();
-        for b in hit.into_iter().map(|i| &things[i]).filter(|b| b.give > 0.0) {
+        for b in hit.into_iter().map(|i| &things[i]).filter(|b| b.ours) {
             let s = &mut self.sets[b.set];
             let e = &mut s.entries[b.entry];
             let mut to = b.to;
@@ -827,7 +941,8 @@ impl Props {
             e.write(&to);
             e.was = Some(to.p);
             e.touched = now;
-            if b.give < 1.0 {
+            e.awake_until = None;
+            if b.ship {
                 if let Some(f) = self.flight.as_mut() {
                     f.pos = to.p.map(f64::from);
                     f.vel = to.v.map(f64::from);
@@ -844,29 +959,82 @@ impl Props {
         self.xmas.as_mut().map(|x| std::mem::take(&mut x.events)).unwrap_or_default()
     }
 
-    /// The christmas cube sat: the server flies it unless a player has it.
+    /// The christmas cube sat: the server flies it unless a player has it in
+    /// a hand (native takes it back the moment they let go).
     fn sat_step(&mut self, now: Instant) {
+        use super::xmas::{Did, SAT};
+        if self.xmas.is_none() {
+            return;
+        }
+        let walls = self.walls();
+        if let Some(at) = self.entry(SAT).filter(|e| e.owner.is_some()).map(|e| position(&e.record))
+            && let Some(x) = self.xmas.as_mut()
+        {
+            x.sat_taken = true;
+            x.sat.carried(at, walls);
+        }
+        self.release(|set, e| set == FURY_SET && entry_of(&e.record) == SAT && e.loose.is_some());
+        let ball = self.xmas.as_ref().and_then(|x| x.sat.ball()).and_then(|n| self.entry(n)).map(|e| position(&e.home));
         let Some(x) = self.xmas.as_mut() else { return };
         x.events.extend(x.timers.due(now));
-        let Some(e) = self.sets.iter_mut().find(|s| s.id == FURY_SET).and_then(|s| s.entries.iter_mut().find(|e| entry_of(&e.record) == super::xmas::SAT)) else {
+        let Some(e) = self.sets.iter_mut().find(|s| s.id == FURY_SET).and_then(|s| s.entries.iter_mut().find(|e| entry_of(&e.record) == SAT)) else {
             return;
         };
         if e.owner.is_some() {
-            x.sat_taken = true;
             return;
         }
         if std::mem::take(&mut x.sat_taken) {
             tracing::debug!(at = ?position(&e.record), "christmas cube sat: the server flies it again");
-            x.sat.resume(position(&e.record), now);
+            x.sat.resume(position(&e.record), velocity(&e.record), rotation(&e.record), now, walls);
         }
-        x.sat.step(now);
-        e.sim = None;
+        let did = x.sat.step(now, walls, body::shape(true, FURY_SET, SAT), ball);
+        if did == Some(Did::PutHome) {
+            tracing::debug!("christmas cube sat: no way back to its route, put home");
+            e.go_home(now);
+        }
+        let before = e.record;
+        (e.sim, e.awake_until) = (None, None);
         e.touched = now;
         set_position(&mut e.record, x.sat.pos);
         set_velocity(&mut e.record, x.sat.vel);
+        set_rotation(&mut e.record, x.sat.rot);
+        set_spin(&mut e.record, x.sat.spin);
         set_bit(&mut e.record, ASLEEP, false);
         set_bit(&mut e.record, HELD, false);
         set_bit(&mut e.record, EXCLUSIVE, false);
+        if e.record != before {
+            e.fresh = e.fresh.max(1);
+        }
+        if let Some(Did::Snowball(n)) = did {
+            x.events.extend(x.timers.snowball());
+            self.snowball_back(n, now);
+        }
+    }
+
+    /// Snowball `n` goes back to its place at the sat's stop, unless it is
+    /// there, or a player still plays with it.
+    fn snowball_back(&mut self, n: u8, now: Instant) {
+        self.release(|set, e| {
+            let done = bit(&e.record, ASLEEP) || e.loose.is_some_and(|t| now.saturating_duration_since(t) >= BALL_LOOSE);
+            set == FURY_SET && entry_of(&e.record) == n && !bit(&e.record, HELD) && done
+        });
+        if let Some(e) = self.entry_mut(n).filter(|e| e.owner.is_none() && !e.at_home()) {
+            tracing::debug!(entry = n, from = ?position(&e.record), "christmas snowball: back at the sat's stop");
+            e.go_home(now);
+        }
+    }
+
+    /// The lobby disc, for the season that does not have it (`lend`).
+    pub fn shared_disc(&self) -> Option<Lent> {
+        let e = self.entry(SHARED_ENTRY as u8)?;
+        Some(Lent { record: e.record, owned: e.owner.is_some(), fresh: e.moving() || e.fresh > 0 })
+    }
+
+    /// The shared disc as it is now: these objects are knocked by it, and
+    /// their messages carry it (call before `step`).
+    pub fn lend(&mut self, disc: Option<Lent>) {
+        let was = self.lent.take().map(|l| l.1);
+        self.lent = disc.map(|d| (d, was.unwrap_or_else(|| body_of(&d.record).p)));
     }
 
     fn entry(&self, n: u8) -> Option<&Entry> {
@@ -955,7 +1123,18 @@ impl Props {
 
     /// A touch grant in the lobby: native's scripts set a var the first
     /// time each disc is taken.
-    pub fn on_grant(&mut self, to: SocketAddr, handle: u32, set: u32, entry: u32) {
+    pub fn on_grant(&mut self, to: SocketAddr, handle: u32, set: u32, entry: u32, generation: u8) {
+        // Theirs from here on: native stops sending an object at its grant,
+        // before the new owner's first state.
+        if let Some(e) = self.any_mut(set, entry) {
+            if e.owner != Some(to) {
+                (e.owner, e.loose) = (Some(to), None);
+            }
+            e.heard = Some(Instant::now());
+            (e.sim, e.stale, e.awake_until) = (None, None, None);
+            e.touched = Instant::now();
+            set_field(&mut e.record, 0, GEN_BITS, u32::from(generation));
+        }
         // Native: the quarter-court disc's holder var follows every grant
         // (`ffffffff` once the server has it again).
         if set == QC_SET && entry == u32::from(QC_ENTRY) {
@@ -971,6 +1150,35 @@ impl Props {
         }
     }
 
+    fn any_mut(&mut self, set: u32, entry: u32) -> Option<&mut Entry> {
+        self.sets.iter_mut().find(|s| s.id == set)?.entries.iter_mut().find(|e| u32::from(entry_of(&e.record)) == entry)
+    }
+
+    /// `from` gave an object up (a granted release): the server's from here
+    /// on, under `generation`.
+    pub fn on_release(&mut self, from: SocketAddr, set: u32, entry: u32, generation: u8) {
+        if let Some(e) = self.any_mut(set, entry).filter(|e| e.owner == Some(from)) {
+            e.release_as(u32::from(generation));
+        }
+    }
+
+    /// Whether `set` is one of these.
+    pub fn has(&self, set: u32) -> bool {
+        self.sets.iter().any(|s| s.id == set)
+    }
+
+    /// Whether a state of an object under touch generation `sent` is of now:
+    /// the touch table's `current`, or (nobody ever asked for it) the
+    /// object's own. A little behind is its owner's own (`owned`) from before
+    /// the last grants reached it (a catch and a throw are one each), or a
+    /// late one of a player who no longer has it.
+    pub fn accepts(&self, set: u32, entry: u32, sent: u8, current: Option<u8>, owned: bool) -> bool {
+        let own = || self.sets.iter().find(|s| s.id == set)?.entries.iter().find(|e| u32::from(entry_of(&e.record)) == entry).map(|e| generation_of(&e.record));
+        let Some(current) = current.or_else(own) else { return true };
+        let behind = (u32::from(current) + GENERATIONS - u32::from(sent) % GENERATIONS) % GENERATIONS;
+        behind == 0 || behind > GENERATIONS / 2 || owned && behind <= 4
+    }
+
     /// The lobby vars this server changed, and whether any changed since
     /// the last call.
     pub fn vars(&mut self) -> (&[(u64, u64)], bool) {
@@ -978,10 +1186,10 @@ impl Props {
         (&self.vars, changed)
     }
 
-    /// The Fury or a released object is moving: their state should go out
-    /// every few frames.
-    pub fn active(&self) -> bool {
-        self.flight.is_some() || self.xmas.is_some() || self.sets.iter().flat_map(|s| &s.entries).any(|e| e.sim.is_some())
+    /// The Fury or a released object is moving.
+    #[cfg(test)]
+    fn active(&self) -> bool {
+        self.flight.is_some() || self.sets.iter().flat_map(|s| &s.entries).any(|e| e.sim.is_some())
     }
 
     /// A shot in the combat area: a blast pushes at once, a bullet when it
@@ -1127,7 +1335,7 @@ impl Props {
             self.flight = None;
             let fury = self.fury;
             if let Some(e) = self.entry_mut(fury) {
-                e.go_home();
+                e.go_home(now);
             }
             return;
         }
@@ -1141,6 +1349,10 @@ impl Props {
         let fury = self.fury;
         if let Some(e) = self.entry_mut(fury) {
             e.sim = None;
+            e.awake_until = None;
+            if stopped {
+                e.fresh = FRESH;
+            }
             set_position(&mut e.record, pos);
             set_velocity(&mut e.record, vel);
             set_rotation(&mut e.record, rot);
@@ -1167,7 +1379,7 @@ impl Props {
             let Some(set) = self.sets.iter_mut().find(|s| s.id == id) else { return };
             match set.entries.iter_mut().find(|e| entry_of(&e.record) == entry) {
                 // Sent before its player's game saw the server take it back.
-                Some(e) if e.owner.is_none() && e.stale == Some(field(&record, 0, ASLEEP)) => {}
+                Some(e) if e.owner.is_none() && e.stale == Some(field(&record, 0, GEN_BITS)) => {}
                 Some(e) => {
                     e.loose = if bit(&record, HELD) { None } else { e.loose.filter(|_| e.owner == Some(from)).or(now) };
                     e.stale = None;
@@ -1175,6 +1387,7 @@ impl Props {
                     e.owner = Some(from);
                     e.heard = now;
                     e.sim = None;
+                    e.awake_until = None;
                     e.touched = Instant::now();
                 }
                 None => set.entries.push(Entry::new(record, Some(from))),
@@ -1242,9 +1455,9 @@ impl Props {
                 if e.owner.is_some() || e.sim.is_some() {
                     continue;
                 }
-                if now.saturating_duration_since(e.touched) >= RESPAWN_UNTOUCHED && position(&e.record) != position(&e.home) {
+                if now.saturating_duration_since(e.touched) >= RESPAWN_UNTOUCHED && !e.at_home() {
                     tracing::debug!(set = format_args!("{:08x}", s.id), entry = entry_of(&e.record), "lobby object untouched for 5 minutes: back where it started");
-                    e.go_home();
+                    e.go_home(now);
                 }
             }
         }
@@ -1268,29 +1481,40 @@ impl Props {
         self.release(|_, e| e.heard.is_none_or(|t| now.saturating_duration_since(t) > SILENCE));
     }
 
-    /// One message per set with the objects no client owns: `(mailbox key, body)`.
-    pub fn broadcast(&self, frame: u64, now_us: u64) -> Vec<(u64, Vec<u8>)> {
+    /// The objects no client owns, one message a set at most: `(mailbox key,
+    /// body)`. Every send has what moves or just changed; every `slow` one
+    /// also as many of the sleeping ones as fit, taking turns. All of them in
+    /// every send was a message of two packets for the christmas set.
+    pub fn broadcast(&mut self, frame: u64, stamp: u32, slow: bool) -> Vec<(u64, Vec<u8>)> {
+        let lent = self.lent.map(|l| l.0);
         self.sets
-            .iter()
+            .iter_mut()
             .filter_map(|s| {
-                let mine: Vec<&Record> = s.entries.iter().filter(|e| e.owner.is_none()).map(|e| &e.record).collect();
-                if mine.is_empty() {
+                let mut all: Vec<(bool, Record)> = Vec::with_capacity(s.entries.len() + 1);
+                all.extend(lent.filter(|l| s.id == FURY_SET && !l.owned).map(|l| (l.fresh, l.record)));
+                for e in s.entries.iter_mut().filter(|e| e.owner.is_none()) {
+                    all.push((e.fresh > 0 || e.moving(), e.record));
+                    e.fresh = e.fresh.saturating_sub(1);
+                }
+                let (hot, rest): (Vec<usize>, Vec<usize>) = (0..all.len()).partition(|&i| all[i].0);
+                // `n` of them, from where the last message left off.
+                let from = s.turn;
+                let some = |of: &[usize], n: usize| (0..n.min(of.len())).map(|k| of[(from + k) % of.len()]).collect::<Vec<_>>();
+                let mut pick = some(&hot, MESSAGE_MAX);
+                let asleep = if slow { some(&rest, MESSAGE_MAX - pick.len()) } else { Vec::new() };
+                s.turn = from.wrapping_add(if asleep.is_empty() { pick.len() } else { asleep.len() });
+                pick.extend(asleep);
+                if pick.is_empty() {
                     return None;
                 }
-                let bits = HEAD * 8 + mine.len() * RECORD_BITS;
-                let mut b = vec![0u8; bits.div_ceil(64) * 8];
-                b[..4].copy_from_slice(&[0xff; 4]);
-                b[4..8].copy_from_slice(&s.id.to_le_bytes());
-                b[8..16].copy_from_slice(&now_us.to_le_bytes());
-                b[16..20].copy_from_slice(&(mine.len() as u32 * COUNT_UNIT).to_le_bytes());
-                for (i, r) in mine.iter().enumerate() {
-                    for k in 0..RECORD_BITS {
-                        if bit(*r, k) {
-                            set_bit(&mut b, HEAD * 8 + i * RECORD_BITS + k, true);
-                        }
-                    }
-                }
-                Some((s.key_base + (frame % 180) * 0x11, b))
+                pick.sort_unstable();
+                let mut head = [0u8; 16];
+                head[..4].copy_from_slice(&[0xff; 4]);
+                head[4..8].copy_from_slice(&s.id.to_le_bytes());
+                // The high word stays 0, as the clients' own stamps have it.
+                head[8..12].copy_from_slice(&stamp.to_le_bytes());
+                let mine: Vec<Record> = pick.into_iter().map(|i| all[i].1).collect();
+                Some((s.key_base + (frame % 180) * 0x11, message_of(&head, &mine)))
             })
             .collect()
     }
@@ -1298,6 +1522,7 @@ impl Props {
 
 #[cfg(test)]
 mod tests {
+    use super::super::xmas;
     use super::*;
 
     /// The christmas lobby: its 36 objects, the Fury on 28 and 44, and the
@@ -1306,11 +1531,12 @@ mod tests {
     #[test]
     fn the_christmas_lobby_has_its_own_objects_fury_and_cube_sat() {
         let mut p = Props::season(true);
-        let sent = records(&p.broadcast(0, 0)[0].1);
-        assert_eq!(sent.len(), 36);
+        let mut sent: Vec<u8> = (0..2).flat_map(|i| records(&p.broadcast(i, 0, true)[0].1)).map(|r| entry_of(&r)).collect();
+        sent.sort_unstable();
+        sent.dedup();
+        assert_eq!(sent.len(), 36, "all of them within two messages");
         assert_eq!((p.fury, p.fury_ctl), (28, 44));
         assert!(p.entry(28).is_some() && p.entry(44).is_some());
-        assert!(p.active());
         let sat = |p: &Props| p.entry(super::super::xmas::SAT).expect("sat").record;
         let start = position(&sat(&p));
         let mut t = Instant::now();
@@ -1332,13 +1558,7 @@ mod tests {
         t += Duration::from_millis(11);
         p.step(t);
         let back = position(&sat(&p));
-        assert!((back[0] + 8.0).abs() < 0.1 && (back[2] - 1.0).abs() < 0.1, "{back:?}");
-        // Snowballs come back for everyone within seconds.
-        for _ in 0..(8 * 90) {
-            t += Duration::from_millis(11);
-            p.step(t);
-        }
-        assert!(p.take_events().iter().any(|e| e.sym == super::super::xmas::EV_SNOWBALL_RESPAWN));
+        assert!((back[0] + 8.0).abs() < 0.1 && (back[2] - 1.0).abs() < 0.2, "{back:?}");
         // The stock lobby has none of it.
         let mut stock = Props::season(false);
         assert_eq!((stock.fury, stock.fury_ctl), (FURY, FURY_CONTROLLER));
@@ -1349,15 +1569,15 @@ mod tests {
     #[test]
     fn an_object_its_owner_stopped_sending_is_the_servers_again() {
         let mut p = Props::new();
-        let all = records(&p.broadcast(0, 0)[0].1).len();
+        let all = records(&p.broadcast(0, 0, true)[0].1).len();
         let mut r = records(&baselines()[0].2)[0];
         set_bit(&mut r, HELD, true);
         p.observe(addr(), &message(&r));
         let now = Instant::now();
         p.expire(now);
-        assert_eq!(records(&p.broadcast(0, 0)[0].1).len(), all - 1);
+        assert_eq!(records(&p.broadcast(0, 0, true)[0].1).len(), all - 1);
         p.expire(now + SILENCE + Duration::from_millis(100));
-        let sent = records(&p.broadcast(0, 0)[0].1);
+        let sent = records(&p.broadcast(0, 0, true)[0].1);
         assert_eq!(sent.len(), all);
         let back = sent.iter().find(|x| entry_of(x) == entry_of(&r)).expect("entry");
         assert!(bit(back, ASLEEP) && !bit(back, HELD));
@@ -1412,7 +1632,10 @@ mod tests {
         let now = Instant::now() + Duration::from_millis(20);
         p.step(now);
         let e = &p.sets[0].entries[0];
-        assert!(e.sim.is_none() && position(&e.record) == home && bit(&e.record, ASLEEP), "home, at rest");
+        assert!(e.sim.is_none() && position(&e.record) == home && velocity(&e.record) == [0.0; 3], "home, at rest");
+        assert!(!bit(&e.record, ASLEEP) && field(&e.record, PUT_BIT, 4) == 1, "awake, and counted as put there");
+        p.step(now + HOME_AWAKE);
+        assert!(bit(&p.sets[0].entries[0].record, ASLEEP), "then asleep");
 
         // Left lying somewhere: nothing at 4 minutes, home at 5.
         let e = &mut p.sets[0].entries[1];
@@ -1493,7 +1716,7 @@ mod tests {
         assert!((at[1] - home[1]).abs() < 1.5 && (at[2] - home[2]).abs() < 1.5, "{at:?}");
         assert!(!bit(&p.entry(FURY).expect("fury").record, ASLEEP));
         // It is in what the server sends.
-        assert_eq!(records(&p.broadcast(0, 0)[0].1).iter().filter(|r| entry_of(r) == FURY).count(), 1);
+        assert_eq!(records(&p.broadcast(0, 0, true)[0].1).iter().filter(|r| entry_of(r) == FURY).count(), 1);
         // Trigger and controller let go: the engine var drops, the ship coasts on.
         p.on_event(addr(), FURY_ENGINE_OFF, 0);
         assert_eq!(p.vars(), (&[(VAR_FURY_ENGINE, 0)][..], true));
@@ -1520,11 +1743,11 @@ mod tests {
     fn a_first_grab_of_each_lobby_disc_sets_natives_var() {
         let mut p = Props::new();
         let who: SocketAddr = "1.2.3.4:5".parse().expect("addr");
-        p.on_grant(who, 7, 0xd33d_44b7, 1);
+        p.on_grant(who, 7, 0xd33d_44b7, 1, 1);
         assert_eq!(p.vars(), (&[(0xd279_7da9_9ab3_17a5, 1)][..], true));
-        p.on_grant(who, 7, 0xd33d_44b7, 1);
+        p.on_grant(who, 7, 0xd33d_44b7, 1, 1);
         assert!(!p.vars().1);
-        p.on_grant(who, 7, 0xb1c7_5c04, 3);
+        p.on_grant(who, 7, 0xb1c7_5c04, 3, 1);
         assert_eq!(p.vars().0.len(), 1);
     }
 
@@ -1547,9 +1770,9 @@ mod tests {
         let mut p = Props::new();
         let a: SocketAddr = "1.2.3.4:5".parse().expect("addr");
         let b: SocketAddr = "1.2.3.4:6".parse().expect("addr");
-        p.on_grant(a, 0x0002_0001, QC_SET, 0);
+        p.on_grant(a, 0x0002_0001, QC_SET, 0, 1);
         assert!(p.vars().0.contains(&(VAR_QC_HOLDER, 0x0002_0001)));
-        p.on_grant(b, 5, QC_SET, 0);
+        p.on_grant(b, 5, QC_SET, 0, 1);
         assert!(p.vars().0.contains(&(VAR_QC_HOLDER, 5)));
         p.forget(a);
         assert!(p.vars().0.contains(&(VAR_QC_HOLDER, 5)));
@@ -1647,8 +1870,8 @@ mod tests {
 
     #[test]
     fn untouched_sets_are_sent_as_native_sent_them() {
-        let p = Props::new();
-        let out = p.broadcast(0, 0);
+        let mut p = Props::new();
+        let out = p.broadcast(0, 0, true);
         assert_eq!(out.len(), 3);
         for ((_, _, native), (_, ours)) in baselines().iter().zip(&out) {
             assert_eq!(ours.len(), native.len());
@@ -1661,7 +1884,7 @@ mod tests {
     #[test]
     fn a_taken_object_leaves_the_servers_list_and_returns_asleep() {
         let mut p = Props::new();
-        let before = p.broadcast(0, 0)[0].1.len();
+        let before = p.broadcast(0, 0, true)[0].1.len();
         // A client's message for the main disc (entry 0), held: one record, 64 bytes.
         let mut rec = records(&baselines()[0].2)[0];
         set_bit(&mut rec, ASLEEP, false);
@@ -1673,11 +1896,11 @@ mod tests {
             set_bit(&mut d, HEAD * 8 + k, bit(&rec, k));
         }
         p.observe(addr(), &d);
-        let during = &p.broadcast(0, 0)[0].1;
+        let during = &p.broadcast(0, 0, true)[0].1;
         assert!(during.len() < before);
         assert_eq!(u32::from_le_bytes(during[16..20].try_into().expect("4")), 17 * COUNT_UNIT);
         p.forget(addr());
-        let after = &p.broadcast(0, 0)[0].1;
+        let after = &p.broadcast(0, 0, true)[0].1;
         assert_eq!(after.len(), before);
         let recs = records(after);
         let disc = recs.iter().find(|r| entry_of(r) == 0).expect("entry 0");
@@ -1924,5 +2147,169 @@ mod tests {
             assert!(v[0] > 0.8 && last[0] - mid[0] > 0.5, "{players}: {v:?} {last:?}");
             assert!(at(&p, FURY_SET, target).owner.is_none() && !bit(&at(&p, FURY_SET, target).record, ASLEEP));
         }
+    }
+
+    fn entry_at(p: &mut Props, n: u8) -> &mut Entry {
+        p.entry_mut(n).expect("entry")
+    }
+
+    /// The sat's loop in the christmas lobby with everything around it: at
+    /// each stop that stop's snowball comes back, thrown away by a player
+    /// or not, and is not knocked off its place by the sat; the sat turns,
+    /// and looks at the ball when it calls it.
+    #[test]
+    fn the_sat_brings_each_snowball_back() {
+        let mut p = Props::christmas();
+        let mut t = Instant::now();
+        // One the server has lying about, one a player threw and left, one in
+        // a hand, one just thrown.
+        let away = [-8.0, 1.0, 1.0];
+        set_position(&mut entry_at(&mut p, 17).record, away);
+        for (n, held, asleep) in [(18, false, true), (19, true, false)] {
+            let mut r = entry_at(&mut p, n).record;
+            set_position(&mut r, away);
+            set_field(&mut r, 0, GEN_BITS, 1);
+            set_bit(&mut r, HELD, held);
+            set_bit(&mut r, ASLEEP, asleep);
+            p.observe(addr(), &message(&r));
+        }
+        let start = rotation(&entry_at(&mut p, xmas::SAT).record);
+        let (mut calls, mut turned) = (0, 0.0f64);
+        for _ in 0..(28 * 120) {
+            t += Duration::from_micros(8333);
+            p.step(t);
+            let r = entry_at(&mut p, xmas::SAT).record;
+            let dot: f64 = rotation(&r).iter().zip(&start).map(|(a, b)| a * b).sum();
+            turned = turned.max(2.0 * dot.abs().min(1.0).acos());
+            if p.take_events().iter().any(|e| e.sym == xmas::EV_SNOWBALL_RESPAWN) {
+                let ball = position(&entry_at(&mut p, 16 + calls).home);
+                let (at, q) = (position(&r), rotation(&r));
+                let d = [0, 1, 2].map(|k| ball[k] - at[k]);
+                let l = d.iter().map(|x| x * x).sum::<f64>().sqrt();
+                let look = (0..3).map(|k| nose(q)[k] * d[k] / l).sum::<f64>();
+                assert!(l < 0.35 && look > 0.9, "stop {calls}: {l} m from the ball, facing it {look}");
+                assert_eq!(velocity(&r), [0.0; 3], "it stands still there");
+                calls += 1;
+            }
+        }
+        assert!(calls >= 4 && turned > 1.0, "{calls} calls, turned {turned}");
+        for (n, home, put) in [(16, true, 0), (17, true, 1), (18, true, 1), (19, false, 0)] {
+            let e = entry_at(&mut p, n);
+            assert_eq!((e.at_home(), field(&e.record, PUT_BIT, 4)), (home, put), "snowball {n}: {:?}", position(&e.record));
+            assert_eq!(e.owner.is_some(), !home);
+        }
+        assert_eq!(p.take_back(), [(FURY_SET, 18, 2)], "the thrown one was its player's until then");
+    }
+
+    /// A player lets go of the sat: the server has it at once, from there,
+    /// under a new generation, and its flight goes on.
+    #[test]
+    fn a_let_go_sat_is_the_servers_at_once() {
+        let mut p = Props::christmas();
+        let mut t = Instant::now();
+        let mut r = entry_at(&mut p, xmas::SAT).record;
+        let from = position(&r);
+        set_field(&mut r, 0, GEN_BITS, 1);
+        for i in 0..60 {
+            t += Duration::from_micros(8333);
+            set_bit(&mut r, HELD, i < 59);
+            set_position(&mut r, [from[0], from[1] + 0.01 * f64::from(i), from[2]]);
+            p.observe(addr(), &message(&r));
+            p.step(t);
+            assert_eq!(entry_at(&mut p, xmas::SAT).owner.is_some(), i < 59);
+        }
+        assert_eq!(p.take_back(), [(FURY_SET, u32::from(xmas::SAT), 2)]);
+        let at = position(&entry_at(&mut p, xmas::SAT).record);
+        assert!((at[1] - from[1] - 0.59).abs() < 0.02, "{at:?}");
+        let mut called = false;
+        for _ in 0..(20 * 120) {
+            t += Duration::from_micros(8333);
+            p.step(t);
+            called |= !p.take_events().is_empty();
+        }
+        assert!(called, "back at a stop");
+    }
+
+    /// What a thrown object does to a resting one goes by their weights: a
+    /// snowball into the ship hardly moves it, the ship into a snowball sends
+    /// it off, and like into like is never faster than it was thrown.
+    #[test]
+    fn a_knock_goes_by_weight() {
+        let hit = |thrown: u8, resting: u8, speed: f64, held: bool| {
+            let mut p = Props::christmas();
+            let mid = [-8.0, 1.5, 1.0];
+            set_position(&mut entry_at(&mut p, resting).record, mid);
+            let mut r = entry_at(&mut p, thrown).record;
+            set_field(&mut r, 0, GEN_BITS, 1);
+            set_bit(&mut r, ASLEEP, false);
+            set_bit(&mut r, HELD, held);
+            set_velocity(&mut r, [speed, 0.0, 0.0]);
+            let t0 = Instant::now();
+            let mut best = 0.0f64;
+            for i in 0..60 {
+                // Its player's game stops it where they meet.
+                let x = (mid[0] - 0.8 + speed * 0.008_333 * f64::from(i)).min(mid[0]);
+                set_position(&mut r, [x, mid[1], mid[2]]);
+                p.observe(addr(), &message(&r));
+                p.step(t0 + Duration::from_micros(8333 * i as u64));
+                best = best.max(velocity(&entry_at(&mut p, resting).record)[0]);
+                if best > 0.0 {
+                    break;
+                }
+            }
+            best
+        };
+        let (like, ship) = (hit(14, 15, 10.0, false), hit(14, 28, 10.0, false));
+        println!("like into like {like}, ball into ship {ship}, ship into ball {}", hit(28, 14, 10.0, false));
+        assert!((like - 7.5).abs() < 0.5, "the same weight: 0.75 of the speed, {like}");
+        assert!(ship < 2.0, "a snowball into the ship: {ship}");
+        assert!(hit(28, 14, 10.0, false) > 10.0, "the ship into a snowball");
+        assert!((hit(14, 15, 10.0, true) - 10.0).abs() < 0.5, "in a hand it pushes along, no faster");
+    }
+
+    /// No message is over a packet, whatever moves; everything asleep still
+    /// goes round within a few of them; and the disc is in both lobbies'.
+    #[test]
+    fn messages_fit_a_packet() {
+        let (mut shared, mut p) = (Props::new(), Props::christmas());
+        assert!(p.entry(0).is_none() && shared.entry(0).is_some());
+        p.lend(shared.shared_disc());
+        let max = super::super::transport::MAX_CHUNK - 24;
+        let of = |b: &[(u64, Vec<u8>)]| records(&b[0].1).iter().map(entry_of).collect::<Vec<_>>();
+        let (a, b) = (p.broadcast(0, 7, true), p.broadcast(1, 7, true));
+        assert_eq!(a[0].1[8..16], [7, 0, 0, 0, 0, 0, 0, 0], "a 32-bit stamp");
+        let mut seen = [of(&a), of(&b)].concat();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 36);
+        assert!(a[0].1.len() <= max && b[0].1.len() <= max);
+        assert!(p.broadcast(2, 7, false).is_empty() && shared.broadcast(2, 7, false).is_empty(), "nothing moves: nothing between");
+        // The sat alone moving is one object a send.
+        let t = Instant::now();
+        (0..400).for_each(|i| p.step(t + Duration::from_micros(8333 * i)));
+        assert_eq!(of(&p.broadcast(3, 7, false)), [xmas::SAT]);
+        // Everything at once: all of it within two sends, each in one packet.
+        for e in &mut p.sets[0].entries {
+            e.push([1.0, 0.0, 0.0], t);
+        }
+        let (a, b) = (p.broadcast(4, 7, false), p.broadcast(5, 7, false));
+        assert!(a[0].1.len() <= max && b[0].1.len() <= max, "{} {}", a[0].1.len(), b[0].1.len());
+        let mut seen = [of(&a), of(&b)].concat();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 35);
+    }
+
+    #[test]
+    fn late_states_are_told_from_new_ones() {
+        let p = Props::new();
+        let ok = |sent, current, owned| p.accepts(FURY_SET, 4, sent, current, owned);
+        assert!(ok(3, Some(3), false) && ok(3, Some(3), true));
+        assert!(!ok(3, Some(4), false), "from before the server took it back");
+        assert!(ok(3, Some(4), true), "its new owner's, from just before the grant");
+        assert!(ok(3, Some(5), true) && ok(14, Some(1), true), "caught and thrown before the first grant was back");
+        assert!(!ok(3, Some(9), true), "older than that");
+        assert!(ok(0, Some(14), false), "ahead of us, round the end");
+        assert!(ok(0, None, false) && !ok(14, None, false), "never asked for: the object's own");
     }
 }

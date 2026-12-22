@@ -3,6 +3,40 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## Unreleased
+
+### Fixed
+- The christmas cube sat flies as native's does. It follows the level's own
+  path, turns its nose the way it flies and to the snowball at each stop,
+  and speeds up and slows down as recorded. Let go of, it is the server's at
+  once (it was two seconds later), and finds its way: to the nearest point of
+  its route it can see, or back the way it was carried. Before, it made for
+  the nearest point through whatever wall was in between, and hung there. If
+  nothing else works it is put back at its first stop.
+- Snowballs come back. The server only told the games so, on a timer, and
+  never moved its own snowballs. Now the one at the sat's stop goes back when
+  the sat settles there, as native does it, also one a player threw and left
+  lying (native leaves those).
+- Lobby objects a player had thrown could be ignored by the others: the
+  server's own states were stamped with the machine's uptime, which is past
+  32 bits on any server up for more than 71 minutes. They now carry the same
+  32-bit session stamp as the arena disc.
+- A player's late states of a lobby object that is another's by then, or the
+  server's again, are no longer used or passed on (as with the arena disc).
+- A thrown object knocks others by weight, taken from their size: a snowball
+  at 10 m/s sent whatever it met off at 15 m/s, the Fury included.
+- The christmas set's messages fit one packet, and go out only for what
+  moves; what is at rest is sent a few times a second.
+- The disc in the main room is one and the same for stock and christmas
+  players in a lobby.
+- A christmas player is not sent the stock lobby's objects while their level
+  loads.
+
+### Known issues
+- The weights are by size alone: the level's own are not known.
+- The cube sat does not take the side trips the level has for players near
+  certain places, and does not shoot snowballs at players.
+
 ## 0.7.9 (2026-12-21)
 
 ### Added

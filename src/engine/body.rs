@@ -89,6 +89,21 @@ fn spun(q: [f32; 4], w: V3, dt: f32) -> [f32; 4] {
     r.map(|x| x / l)
 }
 
+/// The least an object counts as (m³): a flat one is no feather.
+const MASS_MIN: f32 = 2e-5;
+
+/// The area of the face with outward normal `n`, `h` out, of the convex hull
+/// of `points`.
+fn face_area(points: &[V3], n: V3, h: f32) -> f32 {
+    let on: Vec<V3> = points.iter().copied().filter(|&p| dot(p, n) > h - 6e-4).collect();
+    let mid = on.iter().fold([0.0; 3], |m, &p| add(m, p, 1.0 / on.len() as f32));
+    let Some(u) = on.iter().map(|&p| sub(p, mid)).find(|&d| len(d) > 1e-6) else { return 0.0 };
+    let v = cross(n, u);
+    let mut round: Vec<(f32, V3)> = on.iter().map(|&p| sub(p, mid)).map(|d| (dot(d, v).atan2(dot(d, u)), d)).collect();
+    round.sort_by(|a, b| a.0.total_cmp(&b.0));
+    (0..round.len()).map(|i| dot(cross(round[i].1, round[(i + 1) % round.len()].1), n)).sum::<f32>().max(0.0) / 2.0
+}
+
 /// An object's own convex shape (m, from its centre) and how it bounces.
 pub struct Shape {
     points: Vec<V3>,
@@ -97,6 +112,9 @@ pub struct Shape {
     /// From the centre to the furthest point, and to the nearest face.
     reach: f32,
     inner: f32,
+    /// How heavy it is next to the others: its volume (m³). The level's own
+    /// weights are not known, so every object counts as equally dense.
+    pub mass: f32,
     restitution: f32,
     /// It loses speed along a surface, and keeps its spin (the disc).
     friction: bool,
@@ -128,7 +146,8 @@ impl Shape {
         let inner = faces.iter().map(|f| f.1).fold(reach, f32::min).max(0.012);
         let friction = name == DISC;
         let restitution = if friction { RESTITUTION } else if ROUND.contains(&name) { 0.3 } else { 0.6 };
-        Self { points, faces, reach, inner, restitution, friction }
+        let mass = faces.iter().map(|&(n, h)| face_area(&points, n, h) * h / 3.0).sum::<f32>().max(MASS_MIN);
+        Self { points, faces, reach, inner, mass, restitution, friction }
     }
 
     /// The velocity after a bounce off a surface with unit normal `n` (facing
@@ -384,6 +403,24 @@ mod tests {
         assert!((v[0] - 0.5).abs() < 1e-4 && (v[1] - 10.0).abs() < 1e-4, "{v:?}");
         // Moving away from the surface: untouched.
         assert_eq!(disc().bounce([1.0, 2.0, 0.0], [0.0, 1.0, 0.0]), [1.0, 2.0, 0.0]);
+    }
+
+    /// Weight goes by size: a box is its volume, the snowballs weigh about a
+    /// tenth of the cube sat, and nothing in the lobby weighs nothing.
+    #[test]
+    fn weight_goes_by_size() {
+        let corners = (0..8).map(|i| std::array::from_fn(|k| [0.1f32, 0.2, 0.05][k] * if i >> k & 1 == 1 { 1.0 } else { -1.0 })).collect();
+        let b = Shape::new(1, corners);
+        assert!((b.mass - 0.2 * 0.4 * 0.1).abs() < 1e-5, "{}", b.mass);
+        for (o, name) in &shapes().objects {
+            println!("{o:?} {:.6} m3, reach {:.3}", shapes().shapes[name].mass, shapes().shapes[name].reach);
+        }
+        let (sat, ball) = (shape(true, 0xb1c7_5c04, 10), shape(true, 0xb1c7_5c04, 14));
+        assert!((4.0..40.0).contains(&(sat.mass / ball.mass)), "{} {}", sat.mass, ball.mass);
+        for s in shapes().shapes.values() {
+            // Inside the ball around it, and more than the one within.
+            assert!(s.mass <= 4.19 * s.reach.powi(3) * 1.02 + MASS_MIN, "{} for {} m", s.mass, s.reach);
+        }
     }
 
     #[test]

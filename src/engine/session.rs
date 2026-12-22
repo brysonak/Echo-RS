@@ -348,6 +348,8 @@ struct Peer {
     stage: Stage,
     /// In the christmas lobby (`xmas.rs`)?
     xmas: bool,
+    /// Its game said which lobby it is in (`veilnet::LOBBY_IN`).
+    lobby_said: bool,
     last_seen: Instant,
     slot: Option<usize>,
     genidx: u16,
@@ -634,6 +636,14 @@ impl Peer {
         self.equipment.is_some() || self.joined_at.is_some_and(|t| t.elapsed() > SPAWN_WAIT_MAX)
     }
 
+    /// Whether it is settled which lobby this player is in: their game said,
+    /// or is in the level by now and would have. Until then the objects that
+    /// differ are not sent: a christmas player was given the stock ones for
+    /// as long as the level took to load.
+    fn season_known(&self) -> bool {
+        self.lobby_said || self.spawned()
+    }
+
     /// Whether this player's game has not been told of the entrant in `slot`
     /// yet (`JOIN_ROSTER_MAX`): nothing from or about it goes there.
     fn hides(&self, slot: Option<usize>) -> bool {
@@ -653,6 +663,7 @@ impl Peer {
             t,
             stage: Stage::Handshake,
             xmas: false,
+            lobby_said: false,
             last_seen: Instant::now(),
             slot: None,
             genidx: 0,
@@ -2091,6 +2102,8 @@ pub struct Session {
     /// The matchmaker was told this public match takes no more players.
     join_locked: bool,
     started: Instant,
+    /// The wire clock's time when it began.
+    started_us: Option<u64>,
     arena: Arena,
     /// Touch (ownership) state per (object, entry): entry ids are numbered
     /// per object (the lobby's level props `b1c75c04` and `d33d44b7` both
@@ -2179,7 +2192,7 @@ pub struct Session {
     relay_flush_at: Option<Instant>,
     /// Each player's latest relayed body and player state since the last
     /// frame, keyed by (sender, type, object), for `echo_bodies`.
-    body_echo: HashMap<(SocketAddr, u64, u32), (u64, Vec<u8>, u64)>,
+    body_echo: HashMap<(SocketAddr, u64, u32, Option<bool>), (u64, Vec<u8>, u64)>,
     /// When the last server frame went out.
     last_frame_at: Option<Instant>,
     /// Social lobby: the gear show goes out again next frame (native).
@@ -2509,6 +2522,7 @@ impl Session {
             rules_done: 0,
             join_locked: false,
             started: Instant::now(),
+            started_us: None,
             arena,
             touch: HashMap::new(),
             gear,
@@ -3068,9 +3082,15 @@ impl Session {
         self.xmas_props.is_some() && self.peers.get(&who).is_some_and(|p| p.xmas)
     }
 
-    /// The objects of set `set` as `who` has them.
-    fn props_of(&mut self, who: SocketAddr, set: u32) -> &mut super::props::Props {
-        let xmas = set == super::props::FURY_SET && self.in_xmas(who);
+    /// Whether `who` has a christmas object under this number: the disc in
+    /// that set is the same one in both lobbies.
+    fn own_season(&self, who: SocketAddr, set: u32, entry: u32) -> bool {
+        self.social && set == super::props::FURY_SET && entry != super::props::SHARED_ENTRY && self.in_xmas(who)
+    }
+
+    /// The objects entry `entry` of set `set` is one of, as `who` has them.
+    fn props_of(&mut self, who: SocketAddr, set: u32, entry: u32) -> &mut super::props::Props {
+        let xmas = self.own_season(who, set, entry);
         match self.xmas_props.as_mut() {
             Some(p) if xmas => p,
             _ => &mut self.props,
@@ -3083,6 +3103,7 @@ impl Session {
             return;
         }
         let Some(p) = self.peers.get_mut(&from) else { return };
+        p.lobby_said = true;
         if p.xmas == xmas {
             return;
         }
@@ -3095,17 +3116,74 @@ impl Session {
         }
     }
 
+    /// A client's state of the lobby's loose objects: used, and passed on,
+    /// only for those that are the sender's. Native drops a player's states
+    /// of an object from the moment it grants it to someone else, or takes it
+    /// back; passed on, they pulled it back to the old holder for everyone.
+    fn lobby_objects(&mut self, from: SocketAddr, key: u64, set: u32, d: &[u8]) {
+        use super::props::{self, FURY_SET, Record, SHARED_ENTRY, entry_of, generation_of};
+        if d.get(..4).is_none_or(|o| o == [0xff; 4]) {
+            return;
+        }
+        let Some(slot) = self.peers.get(&from).and_then(|p| p.slot) else { return };
+        let all = props::records(d);
+        let mut kept: Vec<Record> = Vec::with_capacity(all.len());
+        for r in &all {
+            let entry = u32::from(entry_of(r));
+            let season = u64::from(self.own_season(from, set, entry)) << 32;
+            let touch = self.touch.get(&(u64::from(set) | season, entry)).copied();
+            let owner = touch.map(|t| t.owner).filter(|o| *o != u32::MAX && self.handle_present(*o));
+            let mine = owner.is_some_and(|o| (o & 0xffff) as usize == slot);
+            if owner.is_some() && !mine {
+                continue;
+            }
+            if self.props_of(from, set, entry).accepts(set, entry, generation_of(r), touch.map(|t| t.generation), mine) {
+                kept.push(*r);
+            }
+        }
+        if kept.is_empty() {
+            return;
+        }
+        let whole = if kept.len() == all.len() { d.to_vec() } else { props::message_of(d, &kept) };
+        if set != FURY_SET || self.xmas_props.is_none() {
+            self.props.observe(from, &whole);
+            self.relay_mailbox(from, PHYSICS, key, &whole);
+            return;
+        }
+        // The disc in this set is everyone's; the rest is for the sender's
+        // own lobby.
+        let xmas = self.in_xmas(from);
+        let (disc, own): (Vec<Record>, Vec<Record>) = kept.iter().partition(|r| u32::from(entry_of(*r)) == SHARED_ENTRY);
+        if !own.is_empty() {
+            let own = props::message_of(d, &own);
+            self.props_of(from, set, SHARED_ENTRY + 1).observe(from, &own);
+        }
+        self.relay_to(from, PHYSICS, key, &whole, Some(xmas));
+        if !disc.is_empty() {
+            let disc = props::message_of(d, &disc);
+            self.props.observe(from, &disc);
+            self.relay_to(from, PHYSICS, key, &disc, Some(!xmas));
+        }
+    }
+
     fn relay_mailbox(&mut self, from: SocketAddr, ty: u64, key: u64, data: &[u8]) {
+        let object = data.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4")));
+        // The stock lobby's objects never reach a christmas player, nor theirs a stock one.
+        let kind = (self.social && is_seasonal(ty, object)).then(|| self.in_xmas(from));
+        self.relay_to(from, ty, key, data, kind);
+    }
+
+    /// Relay to the other players (`kind`: only those in the christmas
+    /// lobby, or only those who are not).
+    fn relay_to(&mut self, from: SocketAddr, ty: u64, key: u64, data: &[u8], kind: Option<bool>) {
         let body_state = is_body_state(ty);
         // The disc has its own copy (`echo_disc`).
         let object = data.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4")));
         if body_state && object != msg::DISC_OBJECT_ID {
-            self.body_echo.insert((from, ty, object), (key, data.to_vec(), self.frame));
+            self.body_echo.insert((from, ty, object, kind), (key, data.to_vec(), self.frame));
         }
         let mut queued = false;
         let sender = self.peers.get(&from).and_then(|p| p.slot);
-        // The stock lobby's objects never reach a christmas player, nor theirs a stock one.
-        let kind = (self.social && is_seasonal(ty, object)).then(|| self.in_xmas(from));
         for (a, p) in self.peers.iter_mut() {
             if *a != from && p.stage == Stage::Joined && (!body_state || p.spawned()) && !p.hides(sender) && kind.is_none_or(|k| p.xmas == k) {
                 p.t.queue_relay(ty, key, data);
@@ -3486,7 +3564,10 @@ impl Session {
             if ty == PHYSICS && self.social {
                 self.gear.observe_physics(from, d);
                 let set = d.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4")));
-                self.props_of(from, set).observe(from, d);
+                if self.props.has(set) {
+                    self.lobby_objects(from, key, set, d);
+                    return;
+                }
             }
             if ty == PHYSICS && self.combat.is_some() {
                 self.gear.observe_physics(from, d);
@@ -4189,7 +4270,7 @@ impl Session {
         }
         self.touch_seq.insert((idx, actor_id), seq);
         // The christmas lobby numbers this object's entries its own way.
-        let own = u64::from(self.social && object == super::props::FURY_SET && self.in_xmas(from)) << 32;
+        let own = u64::from(self.own_season(from, object, entry_id)) << 32;
         let key = (actor_id | own, entry_id);
         let mut e = *self.touch.entry(key).or_insert(TouchEntry { owner: u32::MAX, stamp: 0, generation: 0, held: false });
         // Arena (native, two clients): the disc's touch generation IS the
@@ -4368,8 +4449,16 @@ impl Session {
             // grant; the others learn from the holder's forwarded disc,
             // whose reset count the server moves on.
             self.reliable_to(from, TOUCH_GRANTED, &reply);
-            if self.social && !release {
-                self.props_of(from, object).on_grant(from, new_owner, object, entry_id);
+            if self.social {
+                // What the last holder's game sent is no longer the object's.
+                self.body_echo.retain(|k, _| !(k.1 == PHYSICS && k.2 == object && k.0 != from));
+                let generation = self.touch.get(&key).map_or(0, |t| t.generation);
+                let props = self.props_of(from, object, entry_id);
+                if release {
+                    props.on_release(from, object, entry_id, generation);
+                } else {
+                    props.on_grant(from, new_owner, object, entry_id, generation);
+                }
             }
         } else {
             // A close call: someone else got the disc just before. Logged
@@ -5791,9 +5880,8 @@ impl Session {
         if std::mem::take(&mut self.lobby_gear_show_again) {
             self.lobby_gear_show();
         }
-        // The lobby objects nobody owns, ten times a second (native: 45; they
-        // do not move here, so less is enough).
-        // The Fury, while it flies, goes out 40 times a second.
+        // The lobby objects nobody owns: what moves 40 times a second
+        // (native: 45), the rest a few times a second.
         if self.social {
             // Stepped by the time their states are stamped with, not by when
             // this frame came round: else the places don't fit the stamps.
@@ -5801,6 +5889,7 @@ impl Session {
             self.props.step(at);
             self.props.expire(Instant::now());
             if let Some(x) = self.xmas_props.as_mut() {
+                x.lend(self.props.shared_disc());
                 x.step(at);
                 x.expire(Instant::now());
             }
@@ -5824,23 +5913,45 @@ impl Session {
         }
     }
 
+    /// What the server's lobby objects are stamped with: the frame's time as
+    /// [`session_stamp`](Self::session_stamp) counts it, in step with the
+    /// places they were stepped to.
+    fn prop_stamp(&mut self, now_us: u64) -> u32 {
+        let elapsed = self.started.elapsed().as_micros() as u64;
+        let base = *self.started_us.get_or_insert(now_us.saturating_sub(elapsed));
+        Self::session_stamp(now_us.saturating_sub(base))
+    }
+
+    /// The stamp the clients' own object states carry: µs since the session
+    /// began, well ahead of theirs, in 32 bits. Kept to 32 bits, as the
+    /// clients' own stamps are (native's high word was 0 in every capture):
+    /// about 70 minutes into a session the u64 passed 2^32, and a non-zero
+    /// high word makes every holder's object look older than the server's last
+    /// one for good. The lobby's objects had the machine's uptime here: on a
+    /// server up for more than 71 minutes, always.
+    fn session_stamp(elapsed_us: u64) -> u32 {
+        (elapsed_us + DISC_STAMP_LEAD_US) as u32
+    }
+
     /// The lobby objects nobody owns: the shared ones to everyone, the set
-    /// that differs to the stock or the christmas players only.
+    /// that differs to the stock or the christmas players only (the disc in
+    /// it goes along in both).
     fn send_props(&mut self, frame: u64, now_us: u64) {
-        for (props, xmas) in [(Some(&self.props), false), (self.xmas_props.as_ref(), true)] {
-            let Some(props) = props else { continue };
-            let every = if props.active() { frame_hz() / 40 } else { frame_hz() / 10 };
-            if self.frame % every.max(1) != 0 {
-                continue;
-            }
-            let has_xmas = self.xmas_props.is_some();
-            for (key, body) in props.broadcast(frame, now_us) {
-                let object = u32::from_le_bytes(body[4..8].try_into().expect("4"));
-                for p in self.peers.values_mut().filter(|p| p.stage == Stage::Joined) {
-                    if !is_seasonal(PHYSICS, object) || (has_xmas && p.xmas) == xmas {
-                        p.t.queue_mailbox(PHYSICS, key, &body);
-                    }
-                }
+        let due = |hz: u64| self.frame % (frame_hz() / hz).max(1) == 0;
+        let (fast, slow) = (due(40), due(10));
+        if !fast && !slow {
+            return;
+        }
+        let stamp = self.prop_stamp(now_us);
+        let has_xmas = self.xmas_props.is_some();
+        let stock = self.props.broadcast(frame, stamp, slow);
+        let own = self.xmas_props.as_mut().map(|x| x.broadcast(frame, stamp, slow)).unwrap_or_default();
+        let seasonal = |body: &[u8]| is_seasonal(PHYSICS, u32::from_le_bytes(body[4..8].try_into().expect("4")));
+        for p in self.peers.values_mut().filter(|p| p.stage == Stage::Joined) {
+            let xmas = has_xmas && p.xmas;
+            let known = !has_xmas || p.season_known();
+            for (key, body) in stock.iter().filter(|b| !seasonal(&b.1) || known && !xmas).chain(own.iter().filter(|_| known && xmas)) {
+                p.t.queue_mailbox(PHYSICS, *key, body);
             }
         }
     }
@@ -6360,11 +6471,7 @@ impl Session {
         // the server's disc as newer than its own last one. Ours ran ~2.8 s
         // behind, and after a goal the last holder ignored the server's disc
         // (pin and relaunch) and kept flying its own.
-        // Kept to 32 bits, as the clients' own stamps are (native's high
-        // word was 0 in every capture): about 70 minutes into a session the
-        // u64 passed 2^32, and a non-zero high word makes every holder's
-        // disc look older than the server's last one for good.
-        self.arena.disc_us = (self.started.elapsed().as_micros() as u64 + DISC_STAMP_LEAD_US) & 0xffff_ffff;
+        self.arena.disc_us = u64::from(Self::session_stamp(self.started.elapsed().as_micros() as u64));
         // A holder that left or went silent in play loses the disc to the
         // server (not during a pause: time stands still for the holder too).
         if self.arena.disc_free() && !self.arena.server_disc {
@@ -6674,11 +6781,10 @@ impl Session {
             return;
         }
         let frame = self.frame;
-        let due: Vec<((SocketAddr, u64, u32), (u64, Vec<u8>, u64))> = self.body_echo.iter().filter(|(_, v)| v.2 < frame).map(|(k, v)| (*k, v.clone())).collect();
-        for ((from, ty, object), (key, data, _)) in due {
-            self.body_echo.remove(&(from, ty, object));
+        let due: Vec<((SocketAddr, u64, u32, Option<bool>), (u64, Vec<u8>, u64))> = self.body_echo.iter().filter(|(_, v)| v.2 < frame).map(|(k, v)| (*k, v.clone())).collect();
+        for ((from, ty, object, kind), (key, data, _)) in due {
+            self.body_echo.remove(&(from, ty, object, kind));
             let sender = self.peers.get(&from).and_then(|p| p.slot);
-            let kind = (self.social && is_seasonal(ty, object)).then(|| self.in_xmas(from));
             for (addr, p) in self.peers.iter_mut() {
                 if *addr != from && p.stage == Stage::Joined && p.spawned() && !p.hides(sender) && kind.is_none_or(|k| p.xmas == k) && p.lossy_until.is_some_and(|t| now < t) {
                     p.t.queue_mailbox(ty, key, &data);
@@ -9431,8 +9537,16 @@ mod server_mute_tests {
             bodies.iter().filter(|b| b[4..8] == set.to_le_bytes()).map(|b| u32::from_le_bytes(b[16..20].try_into().unwrap()) / 80).collect::<Vec<_>>()
         };
         s.frame = 0;
+        s.xmas_props.as_mut().unwrap().lend(s.props.shared_disc());
+        // One whose game has not said which lobby it loads, and is not in
+        // the level yet, gets the shared sets only.
+        s.peers.get_mut(&a[3]).unwrap().joined_at = Some(Instant::now());
         s.send_props(0, 0);
-        for (i, want) in [36, 36, 18, 18].into_iter().enumerate() {
+        assert!(count(&took(&mut s, a[3]), FURY_SET).is_empty());
+        s.peers.get_mut(&a[3]).unwrap().joined_at = Some(Instant::now() - Duration::from_secs(600));
+        a[..3].iter().for_each(|a| drop(took(&mut s, *a)));
+        s.send_props(0, 0);
+        for (i, want) in [28, 28, 18, 18].into_iter().enumerate() {
             let got = took(&mut s, a[i]);
             assert_eq!(count(&got, FURY_SET), vec![want], "player {i}'s own set, once");
             assert_eq!(count(&got, super::super::props::QC_SET).len(), 1, "player {i}: the shared set");
@@ -9469,8 +9583,60 @@ mod server_mute_tests {
         assert!(!grab(&mut s, 3, FURY_SET), "in the other stock player's hand");
         assert!(grab(&mut s, 0, super::super::props::QC_SET), "the shared set");
         assert!(!grab(&mut s, 2, super::super::props::QC_SET), "is one for both");
+        // The disc in that set is one for both.
+        let grab_disc = |s: &mut Session, i: usize| {
+            let seq = s.touch_seq.get(&(i, u64::from(FURY_SET))).copied().unwrap_or(0) + 1;
+            let mut r = [0u8; 0x30];
+            r[0..4].copy_from_slice(&FURY_SET.to_le_bytes());
+            r[4..6].copy_from_slice(&seq.to_le_bytes());
+            r[8..12].copy_from_slice(&(i as u32).to_le_bytes());
+            r[0x0c..0x10].copy_from_slice(&(i as u32).to_le_bytes());
+            r[0x10..0x14].copy_from_slice(&u32::MAX.to_le_bytes());
+            r[0x28] = 1;
+            let before = s.peers[&a[i]].t.queued_reliable.len();
+            s.on_touch(a[i], &r);
+            s.peers[&a[i]].t.queued_reliable[before..].iter().any(|m| m.0 == TOUCH_GRANTED)
+        };
+        // A state of `entries`, each (entry, generation), as a game sends it.
+        let state = |entries: &[(u8, u8)]| {
+            use super::super::props::{Record, message_of};
+            let mut head = [0u8; 16];
+            head[4..8].copy_from_slice(&FURY_SET.to_le_bytes());
+            let recs: Vec<Record> = entries
+                .iter()
+                .map(|&(e, g)| {
+                    let mut r = [0u8; std::mem::size_of::<Record>()];
+                    r[0] = g;
+                    r[1] = (e & 31) << 3;
+                    r[2] = e >> 5;
+                    r
+                })
+                .collect();
+            message_of(&head, &recs)
+        };
+        let send = |s: &mut Session, i: usize, d: Vec<u8>| {
+            a.iter().for_each(|a| drop(took(s, *a)));
+            s.on_mailbox(a[i], PHYSICS, 5, &d);
+            a.iter().map(|a| count(&took(s, *a), FURY_SET)).collect::<Vec<_>>()
+        };
+        let none: Vec<u32> = Vec::new();
+        assert!(grab_disc(&mut s, 0), "a christmas player takes the disc");
+        assert!(!grab_disc(&mut s, 2), "out of a stock player's reach");
+        // Its state goes to both lobbies, the snowball beside it only to the
+        // christmas one; a stock player's of the same disc nowhere.
+        assert_eq!(send(&mut s, 0, state(&[(0, 1), (12, 1)])), [none.clone(), vec![2], vec![1], vec![1]]);
+        assert_eq!(send(&mut s, 2, state(&[(0, 0)])), vec![none.clone(); 4]);
+        assert_eq!(send(&mut s, 1, state(&[(12, 0)])), vec![none.clone(); 4], "nor another christmas player's of that snowball");
+        // Taken back by the server, the old holder's late states stop there;
+        // the next holder's go through.
+        s.xmas_props.as_mut().unwrap().expire(Instant::now() + Duration::from_secs(5));
+        s.props_taken_back();
+        assert_eq!(send(&mut s, 0, state(&[(12, 1)])), vec![none.clone(); 4]);
+        assert!(grab(&mut s, 1, FURY_SET));
+        assert_eq!(send(&mut s, 0, state(&[(12, 1)])), vec![none.clone(); 4]);
+        assert_eq!(send(&mut s, 1, state(&[(12, 3)])), [vec![1], none.clone(), none.clone(), none.clone()]);
         // The scripts' events: the christmas players only.
-        s.xmas_props.as_mut().unwrap().step(Instant::now() + Duration::from_secs(60));
+        s.xmas_props.as_mut().unwrap().step(Instant::now() + Duration::from_secs(60)); // the train's whistle
         s.lobby_goal();
         let events = |s: &Session, at: SocketAddr| s.peers[&at].t.queued_reliable.iter().filter(|m| m.0 == COMPONENT_EVENT).count();
         assert!(events(&s, a[0]) > 0 && events(&s, a[1]) > 0);
@@ -9481,8 +9647,22 @@ mod server_mute_tests {
         // A server without the season keeps everyone in the stock lobby.
         s.xmas_props = None;
         assert!(!s.in_xmas(a[0]));
+        a.iter().for_each(|a| drop(took(&mut s, *a)));
+        s.props = Props::new();
         s.send_props(0, 0);
         assert_eq!(count(&took(&mut s, a[0]), FURY_SET), vec![18]);
+    }
+
+    /// The lobby's objects are stamped as the arena's disc: from the
+    /// session's start and in 32 bits, on a machine up for days too.
+    #[test]
+    fn lobby_objects_carry_the_discs_stamp() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: 0, level: msg::LEVEL_SOCIAL };
+        let mut s = Session::new(info, 1);
+        let up = 40 * 24 * 3600 * 1_000_000u64;
+        let first = u64::from(s.prop_stamp(up));
+        assert!((DISC_STAMP_LEAD_US..DISC_STAMP_LEAD_US + 5_000_000).contains(&first), "{first}");
+        assert_eq!(u64::from(s.prop_stamp(up + 25_000)), first + 25_000, "by the frames' own time");
     }
 
     /// Native's lobby entrant data (netrec-lobby-native-20261118, slot-4
