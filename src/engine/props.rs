@@ -490,6 +490,11 @@ pub fn entry_of(r: &Record) -> u8 {
     (0..ENTRY_BITS).fold(0, |v, k| v | u8::from(bit(r, ENTRY_BIT + k)) << k)
 }
 
+/// Under touch generation `generation`.
+pub fn set_generation(r: &mut Record, generation: u8) {
+    set_field(r, 0, GEN_BITS, u32::from(generation));
+}
+
 /// Its touch generation.
 pub fn generation_of(r: &Record) -> u8 {
     field(r, 0, GEN_BITS) as u8
@@ -554,12 +559,15 @@ struct Entry {
     awake_until: Option<Instant>,
     /// Sends left that carry it whether or not it moves.
     fresh: u8,
+    /// A snowball that broke: hidden and out of the way until the cube sat
+    /// makes a new one.
+    broken: bool,
 }
 
 impl Entry {
     fn new(record: Record, owner: Option<SocketAddr>) -> Self {
         let heard = owner.map(|_| Instant::now());
-        Self { record, owner, heard, sim: None, home: record, touched: Instant::now(), loose: None, stale: None, was: None, awake_until: None, fresh: 0 }
+        Self { record, owner, heard, sim: None, home: record, touched: Instant::now(), loose: None, stale: None, was: None, awake_until: None, fresh: 0, broken: false }
     }
 
     /// Back where it started. Its touch generation stays: clients count
@@ -605,8 +613,23 @@ impl Entry {
             set_velocity(&mut self.record, [0.0; 3]);
             set_spin(&mut self.record, [0.0; 3]);
         }
-        set_bit(&mut self.record, ASLEEP, !moving);
+        // Native: one that lies still is awake for a second more.
+        set_bit(&mut self.record, ASLEEP, false);
+        self.awake_until = (!moving).then(|| Instant::now() + HOME_AWAKE);
         self.touched = Instant::now();
+        self.fresh = FRESH;
+    }
+
+    /// It broke: still, where it is, until it is put home.
+    fn smash(&mut self, now: Instant) {
+        self.broken = true;
+        self.sim = None;
+        self.was = None;
+        set_velocity(&mut self.record, [0.0; 3]);
+        set_spin(&mut self.record, [0.0; 3]);
+        set_bit(&mut self.record, ASLEEP, false);
+        self.awake_until = Some(now + HOME_AWAKE);
+        self.touched = now;
         self.fresh = FRESH;
     }
 
@@ -783,7 +806,37 @@ impl Props {
         let sat = sets.iter().filter(|s| s.id == FURY_SET).flat_map(|s| &s.entries).find(|e| entry_of(&e.record) == super::xmas::SAT);
         let rot = sat.map_or([0.0, 0.0, 0.0, 1.0], |e| rotation(&e.record));
         let xmas = xmas.then(|| Xmas { sat: super::xmas::CubeSat::new(now, rot), sat_taken: false, timers: super::xmas::Timers::new(now), events: Vec::new() });
-        Self { sets, pilot: None, flight: None, vars: Vec::new(), vars_changed: false, qc: QuarterCourt::default(), qc_holder: None, fury, fury_ctl, xmas, bullets: Vec::new(), back: Vec::new(), knocked: None, lent: None }
+        let mut p = Self { sets, pilot: None, flight: None, vars: Vec::new(), vars_changed: false, qc: QuarterCourt::default(), qc_holder: None, fury, fury_ctl, xmas, bullets: Vec::new(), back: Vec::new(), knocked: None, lent: None };
+        if let Some(e) = p.xmas.is_some().then(|| p.entry_mut(super::xmas::SAT_SNOWBALL)).flatten() {
+            e.broken = true;
+            p.snowball_vars(super::xmas::SAT_SNOWBALL, true);
+        }
+        p
+    }
+
+    /// A snowball's vars: broken, or back in its next shape.
+    fn snowball_vars(&mut self, n: u8, broken: bool) {
+        let Some(&(_, _, gone, shape)) = super::xmas::SNOWBALLS.iter().find(|b| b.0 == n) else { return };
+        if !broken {
+            let now = self.vars.iter().find(|v| v.0 == shape).map_or(0, |v| v.1);
+            self.set_var(shape, (now + 1) % super::xmas::SNOWBALL_SHAPES);
+        }
+        self.set_var(gone, u64::from(broken));
+    }
+
+    /// A christmas player's script event: a snowball on net actor `actor`
+    /// broke. Native's server takes it back and marks it broken for everyone,
+    /// whoever joins later too; ours did nothing, so others went on seeing it.
+    pub fn snowball_event(&mut self, sym: u64, actor: u64, now: Instant) {
+        if self.xmas.is_none() || !super::xmas::EV_SNOWBALL_DESTROYED.contains(&sym) {
+            return;
+        }
+        let Some(n) = super::xmas::SNOWBALLS.iter().find(|b| b.1 == actor).map(|b| b.0) else { return };
+        self.release(|set, e| set == FURY_SET && entry_of(&e.record) == n);
+        let Some(e) = self.entry_mut(n).filter(|e| !e.broken) else { return };
+        e.smash(now);
+        tracing::debug!(entry = n, "christmas snowball: broken");
+        self.snowball_vars(n, true);
     }
 
     /// What these objects bounce off.
@@ -839,6 +892,9 @@ impl Props {
         let mut things = Vec::new();
         for (set, s) in self.sets.iter_mut().enumerate() {
             for (entry, e) in s.entries.iter_mut().enumerate() {
+                if e.broken {
+                    continue; // nothing to hit
+                }
                 let n = entry_of(&e.record);
                 let ship = s.id == FURY_SET && n == fury;
                 let mut to = e.sim.map_or_else(|| e.body(), |s| s.0);
@@ -1011,16 +1067,21 @@ impl Props {
         }
     }
 
-    /// Snowball `n` goes back to its place at the sat's stop, unless it is
-    /// there, or a player still plays with it.
+    /// The sat makes snowball `n` at its stop: a new one for one that broke,
+    /// and one lying about goes back there, unless a player still plays with
+    /// it.
     fn snowball_back(&mut self, n: u8, now: Instant) {
         self.release(|set, e| {
-            let done = bit(&e.record, ASLEEP) || e.loose.is_some_and(|t| now.saturating_duration_since(t) >= BALL_LOOSE);
-            set == FURY_SET && entry_of(&e.record) == n && !bit(&e.record, HELD) && done
+            let done = e.broken || bit(&e.record, ASLEEP) || e.loose.is_some_and(|t| now.saturating_duration_since(t) >= BALL_LOOSE);
+            set == FURY_SET && entry_of(&e.record) == n && (e.broken || !bit(&e.record, HELD)) && done
         });
-        if let Some(e) = self.entry_mut(n).filter(|e| e.owner.is_none() && !e.at_home()) {
-            tracing::debug!(entry = n, from = ?position(&e.record), "christmas snowball: back at the sat's stop");
+        if let Some(e) = self.entry_mut(n).filter(|e| e.owner.is_none() && (e.broken || !e.at_home())) {
+            let new = std::mem::take(&mut e.broken);
+            tracing::debug!(entry = n, new, from = ?position(&e.record), "christmas snowball: back at the sat's stop");
             e.go_home(now);
+            if new {
+                self.snowball_vars(n, false);
+            }
         }
     }
 
@@ -1452,7 +1513,7 @@ impl Props {
                     e.touched = now;
                     continue;
                 }
-                if e.owner.is_some() || e.sim.is_some() {
+                if e.owner.is_some() || e.sim.is_some() || e.broken {
                     continue;
                 }
                 if now.saturating_duration_since(e.touched) >= RESPAWN_UNTOUCHED && !e.at_home() {
@@ -1580,7 +1641,9 @@ mod tests {
         let sent = records(&p.broadcast(0, 0, true)[0].1);
         assert_eq!(sent.len(), all);
         let back = sent.iter().find(|x| entry_of(x) == entry_of(&r)).expect("entry");
-        assert!(bit(back, ASLEEP) && !bit(back, HELD));
+        assert!(!bit(back, HELD) && !bit(back, ASLEEP), "awake for a second more (native)");
+        p.step(Instant::now() + HOME_AWAKE);
+        assert!(bit(&p.entry(entry_of(&r)).unwrap().record, ASLEEP));
     }
 
     /// Its owner leaves while it flies: the server flies it on, off the
@@ -1608,11 +1671,12 @@ mod tests {
             last = now;
         }
         assert!((0..3).map(|k| (last[k] - start[k]).powi(2)).sum::<f64>() > 1.0, "it moved: {start:?} -> {last:?}");
-        // A still object is only put to sleep.
+        // A still object is only put to sleep, a second later.
         let mut p = Props::new();
         let r = records(&baselines()[0].2).into_iter().find(|r| entry_of(r) != FURY).expect("an object");
         p.observe(addr(), &message(&r));
         p.forget(addr());
+        p.step(Instant::now() + HOME_AWAKE);
         let e = p.sets.iter().flat_map(|s| &s.entries).find(|e| entry_of(&e.record) == entry_of(&r)).expect("entry");
         assert!(e.sim.is_none() && bit(&e.record, ASLEEP));
     }
@@ -1900,6 +1964,7 @@ mod tests {
         assert!(during.len() < before);
         assert_eq!(u32::from_le_bytes(during[16..20].try_into().expect("4")), 17 * COUNT_UNIT);
         p.forget(addr());
+        p.step(Instant::now() + HOME_AWAKE);
         let after = &p.broadcast(0, 0, true)[0].1;
         assert_eq!(after.len(), before);
         let recs = records(after);
@@ -2062,7 +2127,7 @@ mod tests {
             p.observe(addr(), &message(&c));
             p.fury_event(addr(), FURY_ENGINE_ON);
             assert!(at(&p, FURY_SET, fury).owner.is_none());
-            assert_eq!(p.vars().0, [(var, 1)]);
+            assert!(p.vars().0.contains(&(var, 1)));
             assert_eq!(p.take_back(), [(FURY_SET, u32::from(fury), 2), (FURY_SET, u32::from(fury), 4)]);
         }
     }
@@ -2115,7 +2180,7 @@ mod tests {
             let fury = p.fury;
             // Well clear of everything: a prop in the way of the ship.
             let mid = [-8.0, 1.5, 1.0];
-            let target = p.sets[0].entries.iter().map(|e| entry_of(&e.record)).find(|&n| n != fury && n != p.fury_ctl && n != super::super::xmas::SAT).unwrap();
+            let target = p.sets[0].entries.iter().map(|e| entry_of(&e.record)).find(|&n| n != fury && n != p.fury_ctl && n != xmas::SAT && n != xmas::SAT_SNOWBALL).unwrap();
             for e in &mut p.sets[0].entries {
                 let n = entry_of(&e.record);
                 if n == target {
@@ -2312,4 +2377,93 @@ mod tests {
         assert!(ok(0, Some(14), false), "ahead of us, round the end");
         assert!(ok(0, None, false) && !ok(14, None, false), "never asked for: the object's own");
     }
-}
+
+    /// A snowball that broke is hidden for everyone (its var, sent again every
+    /// second to whoever is there), nothing hits it, and the sat makes a new
+    /// one, in the next shape, at its stop.
+    #[test]
+    fn a_broken_snowball_stays_gone_until_the_sat_makes_a_new_one() {
+        let mut p = Props::christmas();
+        let (n, actor, gone, shape) = xmas::SNOWBALLS[1];
+        let var = |p: &Props, h: u64| p.vars.iter().find(|v| v.0 == h).map(|v| v.1);
+        assert_eq!(var(&p, xmas::SNOWBALLS[0].2), Some(1), "the sat's own is hidden from the start");
+        assert_eq!(var(&p, gone), None);
+        p.on_grant(addr(), 0, FURY_SET, u32::from(n), 1);
+        let mut r = p.entry(n).unwrap().record;
+        set_position(&mut r, [3.0, 1.0, 2.0]);
+        set_velocity(&mut r, [4.0, 0.0, 0.0]);
+        p.observe(addr(), &message(&r));
+        p.vars();
+        let now = Instant::now();
+        p.snowball_event(xmas::EV_SNOWBALL_DESTROYED[1], actor, now);
+        assert_eq!((var(&p, gone), p.vars().1), (Some(1), true));
+        let e = p.entry(n).unwrap();
+        assert!(e.owner.is_none() && e.broken && e.sim.is_none());
+        assert_eq!((generation_of(&e.record), velocity(&e.record)), (2, [0.0; 3]));
+        assert_eq!(p.take_back(), vec![(FURY_SET, u32::from(n), 2)]);
+        p.respawn_untouched(now + RESPAWN_UNTOUCHED * 2);
+        assert!(p.entry(n).unwrap().broken, "only the sat brings it back");
+        for want in [1, 2, 0] {
+            p.snowball_event(xmas::EV_SNOWBALL_DESTROYED[0], actor, now);
+            assert_eq!(var(&p, gone), Some(1));
+            p.snowball_back(n, now);
+            assert_eq!((var(&p, gone), var(&p, shape)), (Some(0), Some(want)));
+            assert!(p.entry(n).unwrap().at_home());
+        }
+        // One that lies elsewhere, whole, goes back as it is.
+        set_position(&mut p.entry_mut(n).unwrap().record, [3.0, 1.0, 2.0]);
+        p.snowball_back(n, now);
+        assert!(p.entry(n).unwrap().at_home());
+        assert_eq!(var(&p, shape), Some(0));
+    }
+
+    /// The ship flown at every loose object from six sides: what it hits goes
+    /// off smoothly, however often they meet.
+    #[test]
+    fn what_the_fury_hits_moves_smoothly() {
+        for (name, mk) in [("stock", Props::new as fn() -> Props), ("xmas", Props::christmas as fn() -> Props)] {
+            let base = mk();
+            let set = base.sets.iter().find(|s| s.id == FURY_SET).unwrap();
+            let ids: Vec<u8> = set.entries.iter().map(|e| entry_of(&e.record)).filter(|&n| n != base.fury && n != base.fury_ctl && n != xmas::SAT).collect();
+            let walls = base.walls().unwrap();
+            for n in ids {
+                for d in [[1.0f64, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
+                    let mut p = mk();
+                    let (fury, ctl) = (p.fury, p.fury_ctl);
+                    let at = position(&p.entry(n).unwrap().record);
+                    let from = [0, 1, 2].map(|k| at[k] - d[k] * 0.7);
+                    let f32s = |v: [f64; 3]| v.map(|x| x as f32);
+                    if walls.first_hit(f32s(from), f32s([0, 1, 2].map(|k| d[k] * 0.4))).is_some() {
+                        continue;
+                    }
+                    let q = xmas::facing(d, [0.0, 0.0, 0.0, 1.0]);
+                    let ship = p.entry_mut(fury).unwrap();
+                    set_position(&mut ship.record, from);
+                    set_rotation(&mut ship.record, q);
+                    let mut c = p.entry(ctl).unwrap().record;
+                    set_bit(&mut c, HELD, true);
+                    set_rotation(&mut c, q);
+                    p.observe(addr(), &message(&c));
+                    p.fury_event(addr(), FURY_ENGINE_ON);
+                    let t0 = Instant::now();
+                    let (mut last, mut lv) = (at, [0.0; 3]);
+                    let (mut back, mut jump, mut hits, mut far) = (0, 0.0f64, 0, 0.0f64);
+                    for i in 1..(5 * 120) {
+                        p.observe(addr(), &message(&c));
+                        p.step(t0 + Duration::from_micros(8333 * i));
+                        let r = p.entry(n).unwrap().record;
+                        let (x, v) = (position(&r), velocity(&r));
+                        let moved = (0..3).map(|k| (x[k] - last[k] - v[k] * 0.00833).powi(2)).sum::<f64>().sqrt();
+                        jump = jump.max(moved);
+                        if (0..3).map(|k| v[k] * lv[k]).sum::<f64>() < 0.0 {
+                            back += 1;
+                        }
+                        hits += i32::from(v != lv);
+                        far = far.max((0..3).map(|k| (x[k] - at[k]).powi(2)).sum::<f64>().sqrt());
+                        (last, lv) = (x, v);
+                    }
+                    assert!(jump < 0.1 && back <= 12, "{name} {n} from {d:?}: {back} reversals, {hits} changes of speed, a jump of {jump:.3} m, went {far:.2} m");
+                }
+            }
+        }
+    }}

@@ -111,6 +111,50 @@ pub const EV_SNOWBALL_RESPAWN: u64 = symbol("nevt_to_all_snowball_respawn");
 pub const EV_SNOWBALL_RESPAWN_VO: u64 = symbol("nevt_to_all_snowball_respawn_vo");
 pub const EV_TRAIN_WHISTLE: u64 = symbol("nevt_to_all_snd_train_whistle");
 
+/// A snowball broke against something: its player's game tells the server
+/// (one name for each of its three shapes).
+pub const EV_SNOWBALL_DESTROYED: [u64; 4] = [
+    symbol("nevt_to_server_snowball_destroyed"),
+    symbol("nevt_to_server_snowball_destroyed_0"),
+    symbol("nevt_to_server_snowball_destroyed_1"),
+    symbol("nevt_to_server_snowball_destroyed_2"),
+];
+/// The shapes a snowball comes back in, one after the other (its script's
+/// `(shape + 1) % 3`).
+pub const SNOWBALL_SHAPES: u64 = 3;
+/// The sat's own snowball, the one it shoots: broken (hidden) until then in
+/// native's first full set of vars.
+pub const SAT_SNOWBALL: u8 = 11;
+
+/// The snowballs (script `9435dac4d519b449`): entry, net actor, and their two
+/// replicated vars. The first is 1 while the ball is broken: every client
+/// hides it then, those who join later too. The second is its shape. Native's
+/// server sets the first when a player's game says the ball broke, and at the
+/// sat's stop clears it and moves the shape on (108.4 to 192.7 s of the
+/// recording: seven broken, four back). A var's id is a CSymbol64 of a name
+/// holding the ball's net handle: native's, with this server's handles in
+/// them (`tools/gen_combat_vars.py`'s `barrier_var`, which gives all 17 of
+/// native's own from one).
+pub const SNOWBALLS: [(u8, u64, u64, u64); 17] = [
+    (11, 0x04c9_6cea_21d8_263b, 0xb1d5_c75f_d6ee_a44c, 0xd153_d95b_0c34_26da),
+    (12, 0xd018_daca_80eb_796d, 0xc181_2a19_3cab_496a, 0xa107_341d_e671_cbfc),
+    (13, 0x7676_adaa_2b57_f737, 0xf5f9_d62e_b4c1_dfae, 0x957f_c82a_6e1b_5d38),
+    (14, 0x3ba0_d638_2a00_a435, 0xb375_caeb_32ad_900e, 0xd3f3_d4ef_e877_1298),
+    (15, 0x6b10_1276_1412_5dab, 0x9bd5_3a0b_8bc1_c560, 0xfb53_240f_511b_47f6),
+    (16, 0xf61e_0b75_2e04_a397, 0x7c10_2b05_710e_3518, 0x1c96_3501_abd4_b78e),
+    (17, 0x09e4_c86e_9aff_c5c3, 0xf635_a85a_769c_7702, 0x96b3_b65e_ac46_f594),
+    (18, 0x8989_a416_0ddc_0891, 0x2574_cd12_7d2c_4536, 0x45f2_d316_a7f6_c7a0),
+    (19, 0x4f66_5393_144e_86a5, 0xdc35_550e_2bb3_162e, 0xbcb3_4b0a_f169_94b8),
+    (20, 0xb09c_9088_a0b5_e0f1, 0xdff9_2b7a_e9ee_be82, 0xbf7f_357e_3334_3c14),
+    (21, 0x3603_bef1_4e3f_1d03, 0xf495_a5ee_92df_4340, 0x9413_bbea_4805_c1d6),
+    (22, 0x6f92_c02d_c308_6cff, 0xeb81_d74d_6184_2846, 0x8b07_c949_bb5e_aad0),
+    (23, 0x16e5_a934_ebac_ba6f, 0x5780_2de0_732a_9c52, 0x3706_33e4_a9f0_1ec4),
+    (24, 0x4e67_8d56_f6dc_99d7, 0xc24d_546d_fef6_e1c6, 0xa2cb_4a69_242c_6350),
+    (25, 0x120d_9aff_50a4_1625, 0xe84d_a939_a3d9_80ea, 0x88cb_b73d_7903_027c),
+    (26, 0x88ac_c7f7_a908_fafd, 0x84c1_48a8_789a_ae66, 0xe447_56ac_a240_2cf0),
+    (27, 0x7777_736f_c9c5_e845, 0xb219_b92b_14b3_0ce0, 0xd29f_a72f_ce69_8e76),
+];
+
 /// The sat's cruising speed (m/s), and how fast it gets there or turns off
 /// (m/s²).
 const SAT_SPEED: f64 = 1.5;
@@ -205,7 +249,7 @@ fn cross(a: P3, b: P3) -> P3 {
 
 /// The rotation whose nose (+Z) points along `d`, its top as far up as that
 /// leaves it (`now`'s own top when `d` is straight up or down).
-fn facing(d: P3, now: [f64; 4]) -> [f64; 4] {
+pub fn facing(d: P3, now: [f64; 4]) -> [f64; 4] {
     let z = d.map(|x| x / len(d).max(1e-9));
     let mut x = cross([0.0, 1.0, 0.0], z);
     if len(x) < 0.05 {
@@ -696,5 +740,16 @@ mod tests {
         assert!(answer(Season::Ask, &packet(b'H', 0)).is_none(), "other packets are EchoCombat's");
         assert!(answer(Season::Ask, &ask[..15]).is_none());
         assert_eq!([season_from("ask"), season_from("xmas"), season_from("none")], [Season::Ask, Season::All, Season::None]);
+    }
+
+    /// The snowballs' net actors are the lobby's, and native's own event.
+    #[test]
+    fn the_snowballs_are_the_lobbys() {
+        assert_eq!(EV_SNOWBALL_DESTROYED[1], 0x7e16_5ce3_d5f4_e3c4);
+        for (i, b) in SNOWBALLS.iter().enumerate() {
+            assert_eq!(usize::from(b.0), 11 + i);
+            let h = super::super::msg::social_handle(b.1).expect("a net handle");
+            assert_eq!(super::super::msg::social_actor(h), Some(b.1));
+        }
     }
 }

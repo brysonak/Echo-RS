@@ -627,6 +627,14 @@ pub fn social_handle(actor: u64) -> Option<u16> {
     Some(u16::from_le_bytes([b[8 + 8 * n + 2 * i], b[9 + 8 * n + 2 * i]]))
 }
 
+/// The actor behind one of this server's net handles in the social lobby.
+pub fn social_actor(handle: u16) -> Option<u64> {
+    let b = ids_reply(LEVEL_SOCIAL, LEVEL_SOCIAL, 0)?;
+    let n = b.len().checked_sub(8)? / 10;
+    let i = (0..n).find(|i| b[8 + 8 * n + 2 * i..10 + 8 * n + 2 * i] == handle.to_le_bytes())?;
+    Some(u64::from_le_bytes(b[8 + 8 * i..16 + 8 * i].try_into().ok()?))
+}
+
 /// A captured IdsResponse or replicated-vars `body` relabelled for `level`:
 /// both lead with a level hash, and clients drop one for another level.
 pub fn relabel_level(body: &[u8], level: u64) -> Vec<u8> {

@@ -777,7 +777,19 @@ struct TouchEntry {
     generation: u8,
     /// The owner has it in hand (an exclusive grab), not merely thrown.
     held: bool,
+    /// When it last went to someone else, or back to the server.
+    changed: Option<Instant>,
 }
+
+/// A request for a lobby object that names the wrong owner is declined for
+/// this long after the object last changed hands: its player's game had not
+/// heard of that yet. Every one was granted here, so an object two games
+/// touched at once (thrown among players, or hit by the Fury) went from one to
+/// the other and back, and everyone saw it in two or three places. Native
+/// declines them (`captures/netrec-info-20261118`: 3 of 38 requests, 0.05 and
+/// 0.07 s after the grant before). Longer after, the asker is right: an owner
+/// may have left the object without a word.
+const TOUCH_SETTLE: Duration = Duration::from_secs(1);
 
 // The server clock every session publishes (`wire_clock`), built like
 // native's from machine uptime: small numbers (native's are ~4e6 frames)
@@ -3134,17 +3146,22 @@ impl Session {
             let touch = self.touch.get(&(u64::from(set) | season, entry)).copied();
             let owner = touch.map(|t| t.owner).filter(|o| *o != u32::MAX && self.handle_present(*o));
             let mine = owner.is_some_and(|o| (o & 0xffff) as usize == slot);
-            if owner.is_some() && !mine {
-                continue;
-            }
-            if self.props_of(from, set, entry).accepts(set, entry, generation_of(r), touch.map(|t| t.generation), mine) {
-                kept.push(*r);
+            // As the game's own server (`CR15NetPhysicsCS::SimStateCB`): only
+            // its owner's, passed on under the server's generation. What a
+            // game sends before it is granted the object, everyone else
+            // ignores; used here, the server stopped sending an object that
+            // was still its own.
+            let Some(touch) = touch.filter(|_| mine) else { continue };
+            if self.props_of(from, set, entry).accepts(set, entry, generation_of(r), Some(touch.generation), true) {
+                let mut r = *r;
+                props::set_generation(&mut r, touch.generation);
+                kept.push(r);
             }
         }
         if kept.is_empty() {
             return;
         }
-        let whole = if kept.len() == all.len() { d.to_vec() } else { props::message_of(d, &kept) };
+        let whole = if kept == all { d.to_vec() } else { props::message_of(d, &kept) };
         if set != FURY_SET || self.xmas_props.is_none() {
             self.props.observe(from, &whole);
             self.relay_mailbox(from, PHYSICS, key, &whole);
@@ -4272,7 +4289,7 @@ impl Session {
         // The christmas lobby numbers this object's entries its own way.
         let own = u64::from(self.own_season(from, object, entry_id)) << 32;
         let key = (actor_id | own, entry_id);
-        let mut e = *self.touch.entry(key).or_insert(TouchEntry { owner: u32::MAX, stamp: 0, generation: 0, held: false });
+        let mut e = *self.touch.entry(key).or_insert(TouchEntry { owner: u32::MAX, stamp: 0, generation: 0, held: false, changed: None });
         // Arena (native, two clients): the disc's touch generation IS the
         // disc reset count. Each grant moves it on by one, a goal by one;
         // the grant carries it and the server stamps it into the holder's
@@ -4321,6 +4338,8 @@ impl Session {
             } else if owner_gone || (e.owner == sender && new_owner == sender) {
                 // The owner's own request (a re-grab or a throw) always passes.
                 true
+            } else if !self.arena_level && believed != e.owner && e.changed.is_some_and(|t| t.elapsed() < TOUCH_SETTLE) {
+                false
             } else if !self.arena_level && !e.held {
                 // Lobby props and discs: a client stops owning what it threw
                 // once it comes to rest, without telling anyone (native's
@@ -4433,6 +4452,9 @@ impl Session {
                 }
             }
             let ent = self.touch.get_mut(&key).expect("inserted");
+            if ent.owner != new_owner {
+                ent.changed = Some(Instant::now());
+            }
             ent.owner = new_owner;
             ent.stamp = stamp;
             ent.held = exclusive && !release;
@@ -5909,7 +5931,7 @@ impl Session {
         let shared = self.props.take_back().into_iter().map(|b| (b, 0));
         let own = self.xmas_props.as_mut().map(|x| x.take_back()).unwrap_or_default().into_iter().map(|b| (b, 1u64 << 32));
         for ((set, entry, generation), season) in shared.chain(own) {
-            self.touch.insert((u64::from(set) | season, entry), TouchEntry { owner: u32::MAX, stamp: 0, generation, held: false });
+            self.touch.insert((u64::from(set) | season, entry), TouchEntry { owner: u32::MAX, stamp: 0, generation, held: false, changed: Some(Instant::now()) });
         }
     }
 
@@ -8184,6 +8206,9 @@ impl Session {
                 && let Some(x) = self.xmas_props.as_mut()
             {
                 x.fury_event(from, sym);
+                if let Some(actor) = msg::social_actor(u16::from_le_bytes([d[16], d[17]])) {
+                    x.snowball_event(sym, actor, Instant::now());
+                }
             }
             // Like combat (native relays a client's filter-13 events, the
             // level scripts each client runs, byte for byte to the others):
@@ -9635,6 +9660,26 @@ mod server_mute_tests {
         assert!(grab(&mut s, 1, FURY_SET));
         assert_eq!(send(&mut s, 0, state(&[(12, 1)])), vec![none.clone(); 4]);
         assert_eq!(send(&mut s, 1, state(&[(12, 3)])), [vec![1], none.clone(), none.clone(), none.clone()]);
+        // That snowball breaks: its holder's game tells the server, and
+        // every christmas player is told, one who joins later too.
+        let ball = super::super::xmas::SNOWBALLS.iter().find(|b| b.0 == 12).unwrap();
+        let event = component_event(super::super::xmas::EV_SNOWBALL_DESTROYED[1], 0x6aea_99ee_b2ba_b6c4, msg::social_handle(ball.1).unwrap(), 5);
+        s.on_client_event(a[1], &event);
+        s.props_taken_back();
+        assert_eq!(send(&mut s, 1, state(&[(12, 3)])), vec![none.clone(); 4], "the server's again");
+        for late in [0, 1] {
+            for (i, at) in a.iter().enumerate() {
+                let p = s.peers.get_mut(at).unwrap();
+                p.t.queued_mailbox.clear();
+                // The last one's first full set of vars, then the next update.
+                (p.rep_ready, p.rep_sent) = (true, i != 0 || late == 1);
+                p.rep_waiting.clear();
+            }
+            s.replicate();
+            let told = |s: &Session, i: usize| s.peers[&a[i]].t.queued_mailbox.iter().filter(|m| m.0 == REPLICATED_VARS).any(|m| var_raw(&m.2, ball.2) == Some(1));
+            assert!(told(&s, 1) && (late == 0 || told(&s, 0)));
+            assert!(!told(&s, 2) && !told(&s, 3), "not in the stock lobby");
+        }
         // The scripts' events: the christmas players only.
         s.xmas_props.as_mut().unwrap().step(Instant::now() + Duration::from_secs(60)); // the train's whistle
         s.lobby_goal();
@@ -9651,6 +9696,67 @@ mod server_mute_tests {
         s.props = Props::new();
         s.send_props(0, 0);
         assert_eq!(count(&took(&mut s, a[0]), FURY_SET), vec![18]);
+    }
+
+    /// Two games touch one object at once: the first has it, and the second,
+    /// which had not heard, is declined (native) instead of taking it back.
+    /// Its owner's states reach the others under the server's generation;
+    /// nobody else's do, nor do they stop the server sending its own.
+    #[test]
+    fn an_object_two_games_touch_stays_with_the_first() {
+        use super::super::props::{self, QC_SET};
+        let info = SessionInfo { lobby: Uuid::nil(), mode: 0, level: msg::LEVEL_SOCIAL };
+        let mut s = Session::new(info, 1);
+        let a: Vec<SocketAddr> = (0..3).map(|i| format!("10.0.0.{}:1", i + 1).parse().unwrap()).collect();
+        for (i, at) in a.iter().enumerate() {
+            let mut p = joined_peer(Uuid::from_u128(i as u128 + 1));
+            p.slot = Some(i);
+            p.generation = Some(0);
+            p.equipment = Some(vec![1; 56]);
+            s.peers.insert(*at, p);
+            s.slot_addr[i] = Some(*at);
+        }
+        let ask = |s: &mut Session, i: usize, believed: u32| {
+            let seq = s.touch_seq.get(&(i, u64::from(QC_SET))).copied().unwrap_or(0) + 1;
+            let mut r = [0u8; 0x30];
+            r[0..4].copy_from_slice(&QC_SET.to_le_bytes());
+            r[4..6].copy_from_slice(&seq.to_le_bytes());
+            r[8..12].copy_from_slice(&(i as u32).to_le_bytes());
+            r[0x0c..0x10].copy_from_slice(&(i as u32).to_le_bytes());
+            r[0x10..0x14].copy_from_slice(&believed.to_le_bytes());
+            r[0x14..0x18].copy_from_slice(&3u32.to_le_bytes());
+            s.on_touch(a[i], &r);
+            s.peers[&a[i]].t.queued_reliable.last().unwrap().0 == TOUCH_GRANTED
+        };
+        let mut head = [0u8; 16];
+        head[4..8].copy_from_slice(&QC_SET.to_le_bytes());
+        let state = |g: u8| {
+            let mut r: props::Record = [0; std::mem::size_of::<props::Record>()];
+            (r[0], r[1]) = (g, 3 << 3);
+            props::message_of(&head, &[r])
+        };
+        let heard = |s: &mut Session, i: usize, d: &[u8]| {
+            s.on_mailbox(a[i], PHYSICS, 5, d);
+            let to = s.peers.get_mut(&a[2]).unwrap();
+            std::mem::take(&mut to.t.queued_mailbox).iter().filter(|m| m.0 == PHYSICS).map(|m| props::generation_of(&props::records(&m.2)[0])).collect::<Vec<_>>()
+        };
+        let sent = |s: &mut Session| s.props.broadcast(0, 0, true).iter().filter(|b| b.1[4..8] == QC_SET.to_le_bytes()).flat_map(|b| props::records(&b.1)).any(|r| props::entry_of(&r) == 3);
+        assert!(heard(&mut s, 0, &state(0)).is_empty(), "not granted yet");
+        assert!(sent(&mut s), "still the server's");
+        assert!(ask(&mut s, 0, u32::MAX));
+        assert!(!sent(&mut s));
+        assert!(!ask(&mut s, 1, u32::MAX), "too late");
+        assert_eq!(heard(&mut s, 0, &state(1)), [1]);
+        assert!(heard(&mut s, 1, &state(1)).is_empty());
+        // The owner throws it: its game says so a round trip later.
+        assert!(ask(&mut s, 0, 0));
+        assert_eq!(heard(&mut s, 0, &state(1)), [2], "the server's own count");
+        // Caught by one who knew whose it was.
+        assert!(ask(&mut s, 1, 0));
+        assert!(heard(&mut s, 0, &state(2)).is_empty());
+        // A wrong idea of the owner, long after: granted.
+        s.touch.values_mut().for_each(|t| t.changed = Instant::now().checked_sub(TOUCH_SETTLE * 2));
+        assert!(ask(&mut s, 0, u32::MAX));
     }
 
     /// The lobby's objects are stamped as the arena's disc: from the

@@ -3,6 +3,24 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.8.1 (2026-12-22)
+
+### Fixed
+- Lobby objects thrown among players, or hit by the Fury, no longer show in
+  two or three places. When two games touched the same object at about the same
+  time, the server gave it to each of them in turn, and it went back and
+  forth. As on native's server, one whose game had not yet heard who has the
+  object is now turned down.
+- Only an object's owner moves it. A game's states of an object it had not
+  been given made the server stop sending that object for up to two seconds.
+  Owners' states are passed on under the server's own count, as native does.
+- Broken christmas snowballs are gone for everyone, also for those who join
+  later. The server ignored the games telling it that one broke.
+- The cube sat makes new snowballs: at each stop a broken one comes back, in
+  the next of its three shapes. The games kept them hidden before.
+- The sat's own snowball, the one it shoots, no longer hangs in the lobby.
+- An object let go of at rest stays awake a second more, as native's.
+
 ## 0.8.0 (2026-12-22)
 
 ### Fixed
