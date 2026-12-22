@@ -237,6 +237,14 @@ const GAUSS_CP1_DOORS: [u16; 4] = [0x171, 0x173, 0x170, 0x172];
 const GAUSS_TRACK_DOORS: [(u16, [u16; 4]); 2] = [(116, [0x162, 0x161, 0x163, 0x160]), (157, [0x173, 0x170, 0x172, 0x171])];
 const GAUSS_CP2_DOORS: [u16; 2] = [0x174, 0x175];
 const GAUSS_CP2_DOORS_AFTER: f32 = 5.03;
+/// Each door's level var: 1.0 shut, 0 open (native Gauss, both server
+/// recordings and the client one, 2026-11-16: set on the frame after the
+/// toggles, and what the doors follow, as Fission's pillars do theirs). Ours
+/// left them at the baseline's 1.0 for the whole match, so the doors were
+/// toggled and stayed shut. Checkpoint 1's shut again behind the payload, at
+/// trackpoint 157; the ones it shuts at 116 are in the track's own vars.
+const GAUSS_CP1_DOOR_VARS: [u64; 4] = [0x8ceb_52de_ed6d_a507, 0x9293_53bd_3828_52ef, 0xcb0b_3ddb_4d1f_7649, 0xd573_3cb8_985a_81a1];
+const GAUSS_CP2_DOOR_VARS: [u64; 2] = [0xa44b_a23e_5401_f069, 0xba33_a35d_8144_0781];
 fn gauss_doors(handles: &[u16]) -> Vec<Out> {
     [handles, handles].concat().into_iter().map(|h| Out::Event(FISSION_TOGGLE, OBJECT_MODULE, h, FILTER_ALL_ALT)).collect()
 }
@@ -317,6 +325,46 @@ fn station_vars(level: u64) -> Option<(u16, &'static [(u64, u64); 120])> {
         LEVEL_COMBUSTION => Some((COMBUSTION_STATION_HANDLE, &COMBUSTION_STATION_VARS)),
         _ => None,
     }
+}
+
+/// An ability station's events (server-only, from the client using it): used,
+/// and ready again 30 s or more later. Native's server sets the station's var
+/// to 0 and back to 1 on them.
+const ABILITY_USED: u64 = 0xea7a_6e23_ed5c_ace2;
+const ABILITY_READY: u64 = 0x8a4a_9239_b3d3_06ac;
+/// One station's (net handle, var) per map. The others' vars come from it by
+/// the handle hash (`tools/gen_combat_vars.barrier_var`), which gives every
+/// recorded pair exactly (Dyson 0x95 and 0x97, Fission 0xdc and 0xdd, Gauss
+/// 0x14b and 0x14d, Combustion 0x96). The learned tables had only the
+/// stations used twice in a recording, and Gauss's never came back.
+fn ability_station(level: u64) -> Option<(u16, u64)> {
+    match level {
+        LEVEL_DYSON => Some((0x94, 0x282b_a8fe_76e8_747c)),
+        LEVEL_COMBUSTION => Some((0x94, 0xefeb_9144_f1e6_b5e0)),
+        LEVEL_FISSION => Some((0xda, 0xc8f7_c5a4_0788_de52)),
+        LEVEL_GAUSS => Some((0x149, 0xabf4_b7c2_e20c_2d22)),
+        _ => None,
+    }
+}
+
+/// Ability station `handle`'s var, if it is one of the level's.
+fn ability_station_var(level: u64, handle: u16) -> Option<u64> {
+    let (h0, v0) = ability_station(level)?;
+    // The name holds the handle as four hex digits, 34 characters before its
+    // end; the hash is affine in the bytes of names of one length.
+    let mut var = v0;
+    for (i, (a, b)) in format!("{h0:04x}").bytes().zip(format!("{handle:04x}").bytes()).enumerate() {
+        // Bit by bit: `symbol_from` folds upper case.
+        for bit in 0..8 {
+            if (a ^ b) >> bit & 1 != 0 {
+                let mut d = [0u8; 38];
+                d[i] = 1 << bit;
+                var ^= crate::wire::symbol::symbol_from(std::str::from_utf8(&d).ok()?, 0);
+            }
+        }
+    }
+    let base = super::msg::baseline(level, 0)?.first()?;
+    super::msg::var_raw(base, var).map(|_| var)
 }
 
 /// Native Fission 2026-12-08: each end-game pillar has a level var, 1.0 while
@@ -1061,6 +1109,8 @@ pub struct Combat {
     track_vars: Vec<(u16, u64, u64, u64)>,
     /// Level vars from `track_vars` set so far.
     track_set: Vec<(u64, Val)>,
+    /// Ability stations used or back so far (see `ABILITY_USED`).
+    abilities: Vec<(u64, Val)>,
     /// EchoCombat's private match rules (VeilNet keeps them; see `set_echocombat`).
     ec: EchoRules,
     /// RULES page 1 (private capture maps): POINT UNLOCK, CAPTURE TIME,
@@ -1145,6 +1195,7 @@ impl Combat {
             to_beat: None,
             track_vars: track_vars(level),
             track_set: Vec::new(),
+            abilities: Vec::new(),
             ec: EchoRules::default(),
             unlock: 0,
             capture_secs: 0,
@@ -1218,6 +1269,7 @@ impl Combat {
         }
         self.script.vars(&mut v);
         v.extend(self.track_set.iter().copied());
+        v.extend(self.abilities.iter().copied());
         v.extend(self.stands.iter().map(|&(var, x)| (var, Val::F32(x))));
         if self.level == LEVEL_FISSION {
             v.extend(FISSION_PILLAR_VARS.iter().map(|&(h, var)| (var, Val::F32(if self.pillars_raised.contains(&h) { 0.0 } else { 1.0 }))));
@@ -1267,7 +1319,14 @@ impl Combat {
         ];
         match self.level {
             LEVEL_FISSION => v.push((VAR_CLAIM_STATE_FISSION, Val::Raw(claim))),
-            LEVEL_GAUSS => v.push((VAR_CLAIM_STATE_GAUSS, Val::Raw(claim))),
+            LEVEL_GAUSS => {
+                v.push((VAR_CLAIM_STATE_GAUSS, Val::Raw(claim)));
+                let shut = |open: bool| Val::F32(if open { 0.0 } else { 1.0 });
+                let one = p.door.is_some_and(|d| d <= GAUSS_DOOR_SECS - GAUSS_DOOR_OPEN_AFTER) && p.best_tp < GAUSS_TRACK_DOORS[1].0;
+                let two = p.next >= 2 && p.cp2_doors.is_none();
+                v.extend(GAUSS_CP1_DOOR_VARS.map(|k| (k, shut(one))));
+                v.extend(GAUSS_CP2_DOOR_VARS.map(|k| (k, shut(two))));
+            }
             _ => {}
         }
         if let Some(d) = p.door {
@@ -1617,6 +1676,12 @@ impl Combat {
     /// A client's `SR15NetComponentEvent` (server-only, filter 5): what the
     /// level's scripts do with it natively.
     pub fn client_event(&mut self, sym: u64, module: u64, handle: u16) {
+        if matches!(sym, ABILITY_USED | ABILITY_READY) {
+            if let Some(var) = ability_station_var(self.level, handle) {
+                upsert(&mut self.abilities, var, Val::Lo8(u8::from(sym == ABILITY_READY)));
+            }
+            return;
+        }
         self.script.event(sym, module, handle);
         if let Some((first, table)) = station_vars(self.level)
             && let Some(&(a, b)) = handle.checked_sub(first).and_then(|i| table.get(usize::from(i)))
@@ -3616,13 +3681,56 @@ mod tests {
         let away = [(1u8, true, Some([500.0, 0.0, 0.0]), 0)];
         let open = |v: &[Out]| v.iter().filter(|o| matches!(o, Out::Event(GAUSS_DOOR_OPEN, MOD_GAUSS_CHECKPOINT, 0x15b, _))).count();
         assert_eq!(open(&run(&mut c, 18.0, &away)), 0, "not before 21.36 s");
+        for k in GAUSS_CP1_DOOR_VARS {
+            assert_eq!(var(&c, k), Some(Val::F32(1.0)), "still shut");
+        }
         let v = run(&mut c, 7.0, &away);
         assert_eq!(open(&v), 1, "once, as the door opens");
         for h in GAUSS_CP1_DOORS {
             assert_eq!(v.iter().filter(|o| **o == Out::Event(FISSION_TOGGLE, OBJECT_MODULE, h, FILTER_ALL_ALT)).count(), 2, "door 0x{h:x} toggled (twice, as native)");
         }
+        for k in GAUSS_CP1_DOOR_VARS {
+            assert_eq!(var(&c, k), Some(Val::F32(0.0)), "open on every client, late ones too");
+        }
+        for k in GAUSS_CP2_DOOR_VARS {
+            assert_eq!(var(&c, k), Some(Val::F32(1.0)), "checkpoint 2's are not");
+        }
         assert_eq!(var(&c, VAR_GAUSS_DOOR), Some(Val::Lo32(0)));
         assert_eq!(open(&run(&mut c, 10.0, &away)), 0);
+    }
+
+    /// Every door var is one the level has, shut to begin with.
+    #[test]
+    fn gauss_door_vars_are_the_levels() {
+        let base = &crate::engine::msg::baseline(LEVEL_GAUSS, 0).expect("Gauss baseline")[0];
+        for k in GAUSS_CP1_DOOR_VARS.into_iter().chain(GAUSS_CP2_DOOR_VARS) {
+            assert_eq!(crate::engine::msg::var_raw(base, k).map(|v| v as u32), Some(1f32.to_bits()), "{k:016x}");
+        }
+    }
+
+    /// Native's recorded ability stations: used, then ready again.
+    #[test]
+    fn ability_stations_come_back() {
+        for (level, handle, key) in [
+            (LEVEL_DYSON, 0x95, 0x3653_a99d_a3ad_8394),
+            (LEVEL_DYSON, 0x97, 0x6fcb_c7fb_d69a_a732),
+            (LEVEL_COMBUSTION, 0x94, 0xefeb_9144_f1e6_b5e0),
+            (LEVEL_COMBUSTION, 0x96, 0xb673_ff22_84d1_9146),
+            (LEVEL_FISSION, 0xdc, 0x916f_abc2_72bf_faf4),
+            (LEVEL_FISSION, 0xdd, 0xfe2f_3427_6ba1_7cd4),
+            (LEVEL_GAUSS, 0x149, 0xabf4_b7c2_e20c_2d22),
+            (LEVEL_GAUSS, 0x14a, 0x08e1_3fcc_03f9_f230),
+            (LEVEL_GAUSS, 0x14b, 0x4f01_50c9_a38b_217e),
+            (LEVEL_GAUSS, 0x14d, 0x3e39_ce4f_6fd0_50b6),
+        ] {
+            assert_eq!(ability_station_var(level, handle), Some(key), "0x{handle:x}");
+            let mut c = Combat::new(level, 400, serde_json::json!({}), serde_json::json!({})).expect("combat map");
+            c.client_event(ABILITY_USED, OBJECT_MODULE, handle);
+            assert_eq!(var(&c, key), Some(Val::Lo8(0)), "0x{handle:x} used");
+            c.client_event(ABILITY_READY, OBJECT_MODULE, handle);
+            assert_eq!(var(&c, key), Some(Val::Lo8(1)), "0x{handle:x} back");
+        }
+        assert_eq!(ability_station_var(LEVEL_GAUSS, 0xffff), None, "not the level's");
     }
 
     /// Gauss checkpoint 2 (VM 2026-12-17: its doors stayed locked): the
@@ -3646,6 +3754,14 @@ mod tests {
         assert_eq!(v.iter().filter(|o| **o == Out::Event(u64::MAX, OBJECT_MODULE, 0x16f, FILTER_ALL)).count(), 1, "{v:?}");
         for h in GAUSS_CP2_DOORS {
             assert!(v.contains(&Out::Event(FISSION_TOGGLE, OBJECT_MODULE, h, FILTER_ALL_ALT)), "cp2 door 0x{h:x}");
+        }
+        for k in GAUSS_CP2_DOOR_VARS {
+            assert_eq!(var(&c, k), Some(Val::F32(0.0)), "checkpoint 2's doors open");
+        }
+        // Checkpoint 1's shut again behind the payload (native, 157).
+        c.payload.as_mut().expect("p").best_tp = 157;
+        for k in GAUSS_CP1_DOOR_VARS {
+            assert_eq!(var(&c, k), Some(Val::F32(1.0)), "shut behind it");
         }
         assert_eq!(var(&c, 0x1856_51ce_8e5f_1fb4), Some(Val::Raw(0x0000_022c_0000_0003)));
         assert_eq!(var(&c, 0x6f30_2d48_1f8e_d74c), Some(Val::Raw(1)));

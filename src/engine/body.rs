@@ -247,6 +247,69 @@ impl Body {
         self.v != [0.0; 3] || self.w != [0.0; 3]
     }
 
+    /// How fast the point `at` (from its centre) of it moves.
+    pub fn speed_at(&self, at: V3) -> V3 {
+        add(self.v, cross(self.w, at), 1.0)
+    }
+
+    /// Its corner furthest towards `n`, from its centre.
+    pub fn corner(&self, shape: &Shape, n: V3) -> V3 {
+        shape.points.iter().map(|&p| turned(self.q, p)).max_by(|a, b| dot(*a, n).total_cmp(&dot(*b, n))).unwrap_or_default()
+    }
+
+    /// How deep it is in `walls` (m).
+    pub fn depth(&self, walls: Option<&Walls>, shape: &Shape) -> f32 {
+        let tris = walls.map(|w| w.around(self.p, shape.reach + 0.05)).unwrap_or_default();
+        self.contact(shape, &tris).map_or(0.0, |c| c.deep)
+    }
+
+    /// Whether the two objects are inside each other: how deep, and the
+    /// shortest way out for `other` (unit).
+    pub fn overlap(&self, shape: &Shape, other: &Body, theirs: &Shape) -> Option<(f32, V3)> {
+        let apart = sub(other.p, self.p);
+        let d = len(apart);
+        if d >= shape.reach + theirs.reach {
+            return None;
+        }
+        let a: Vec<V3> = shape.points.iter().map(|&p| turned(self.q, p)).collect();
+        let b: Vec<V3> = theirs.points.iter().map(|&p| add(apart, turned(other.q, p), 1.0)).collect();
+        let far = |of: &[V3], n: V3| of.iter().copied().max_by(|x, y| dot(*x, n).total_cmp(&dot(*y, n))).unwrap_or_default();
+        let mut best = (f32::MAX, [0.0, 1.0, 0.0]);
+        // How deep along `n`; false: apart that way, so not touching at all.
+        let mut along = |n: V3| {
+            let deep = dot(far(&a, n), n) - dot(far(&b, n.map(|x| -x)), n);
+            if deep < best.0 {
+                best = (deep, n);
+            }
+            deep > 0.0
+        };
+        if d > 1e-4 && !along(apart.map(|x| x / d)) {
+            return None;
+        }
+        let faces = shape.faces.iter().map(|f| turned(self.q, f.0)).chain(theirs.faces.iter().map(|f| turned(other.q, f.0).map(|x| -x)));
+        for n in faces {
+            if !along(n) {
+                return None;
+            }
+        }
+        // Edge past edge: towards the nearest points of the two.
+        let mut x = sub(b[0], a[0]);
+        for _ in 0..32 {
+            let l = len(x);
+            if l < 1e-4 {
+                break;
+            }
+            let n = x.map(|c| c / l);
+            if !along(n) {
+                return None;
+            }
+            let go = sub(sub(far(&b, n.map(|c| -c)), far(&a, n)), x);
+            let t = (-dot(x, go) / dot(go, go).max(1e-12)).clamp(0.0, 1.0);
+            x = add(x, go, t);
+        }
+        Some(best)
+    }
+
     /// The deepest contact with `tris`: a corner of the body through a
     /// surface, else a surface's edge or corner inside the body.
     fn contact(&self, shape: &Shape, tris: &[Tri]) -> Option<Contact> {

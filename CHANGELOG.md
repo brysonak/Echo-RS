@@ -3,6 +3,43 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.8.2 (2026-12-22)
+
+### Fixed
+- Lobby objects the Fury presses on or turns against no longer flicker between
+  two or three places. The server only parted objects flying at each other; the
+  ship turned into one, or held against it, was left inside it. Every game then
+  pushed the two apart, and each server state put them back. The server now
+  moves them apart itself, and what presses an object into a wall gives way.
+- The christmas cube sat, bumped but not grabbed, stays with that player for a
+  second. The server took it back at once, so it changed hands over and over
+  while they touched it.
+- How often an object was put back where it starts is counted as the game
+  does, 0 to 14. Ours went on to 15, which to the game means "none yet".
+- Combat, Surge (Gauss): the checkpoint doors stay open. Each door follows a
+  value the server owns (1 shut, 0 open). The server sent the doors' open
+  events but left that value at shut for the whole match. It now opens them
+  21.4 s after checkpoint 1 and 5 s after checkpoint 2, for players who join
+  later too, and shuts checkpoint 1's again behind the payload, as native does.
+- Combat: ability stations come back for everyone after use. Native's server
+  marks a station used and, 30 s or more later, ready again. Ours had only
+  some of the stations, and on Surge none that came back.
+- DETONATOR: it goes off where it is. The server kept one position per player,
+  so a mine or DRONE of the same player could take the DETONATOR's place, and
+  it did not read the messages games send with two or more thrown objects out.
+  STUN FIELD, DOT FIELD, DRONE, ARC MINE and INSTANT REPAIR had the same fault.
+- DETONATOR: a player or dummy in front of one that had landed is hit. The
+  server took everyone ahead of its flight to be behind a wall; the map's own
+  walls and barriers decide now.
+- DETONATOR: it reaches 2 m to a body's surface, as native's does (it was
+  1.5 m; a quarter of native's recorded hits were further out than ours
+  reached). Damage falls off with distance, from 65 close by to 45 at the
+  edge, where ours did 65 at any distance.
+- DETONATOR and METEOR: a dummy is hit if any part of it is in sight, not only
+  its nearest part.
+- METEOR: a hit on a player who has just moved away does the damage of where
+  the shooter saw them. It counted as a hit but could do no damage.
+
 ## 0.8.1 (2026-12-22)
 
 ### Fixed

@@ -110,6 +110,9 @@ const JUMP: f32 = 1.5;
 /// A Fury a player knocked (not in a hand) is the server's again after this:
 /// its script's own `transfer_to_server_start_time` and limit.
 const FURY_BACK: Duration = Duration::from_secs(1);
+
+/// Objects this little inside each other (m) are left alone.
+const TOUCHING: f32 = 0.002;
 /// A snowball let go of this long ago is the server's to bring back, even if
 /// it never came to rest. Native leaves one its player's game still has where
 /// it is, for good; then the sat's stop stays empty.
@@ -550,6 +553,10 @@ struct Entry {
     touched: Instant,
     /// Its owner's, but out of their hand since then.
     loose: Option<Instant>,
+    /// Its owner has had it in a hand, not only bumped it.
+    held: bool,
+    /// How it lay when `part` last looked.
+    lay: Option<([f32; 3], [f32; 4])>,
     /// The generation of the client the server took it back from: what that
     /// client still sends for a frame or two is no longer the object's state.
     stale: Option<u32>,
@@ -567,7 +574,7 @@ struct Entry {
 impl Entry {
     fn new(record: Record, owner: Option<SocketAddr>) -> Self {
         let heard = owner.map(|_| Instant::now());
-        Self { record, owner, heard, sim: None, home: record, touched: Instant::now(), loose: None, stale: None, was: None, awake_until: None, fresh: 0, broken: false }
+        Self { record, owner, heard, sim: None, home: record, touched: Instant::now(), loose: None, held: false, lay: None, stale: None, was: None, awake_until: None, fresh: 0, broken: false }
     }
 
     /// Back where it started. Its touch generation stays: clients count
@@ -576,7 +583,7 @@ impl Entry {
         let (generation, put) = (field(&self.record, 0, GEN_BITS), field(&self.record, PUT_BIT, 4));
         self.record = self.home;
         set_field(&mut self.record, 0, GEN_BITS, generation);
-        set_field(&mut self.record, PUT_BIT, 4, (put + 1) & 15);
+        set_field(&mut self.record, PUT_BIT, 4, (put + 1) % GENERATIONS);
         set_bit(&mut self.record, ASLEEP, false);
         self.sim = None;
         self.was = None;
@@ -602,6 +609,7 @@ impl Entry {
     fn release_as(&mut self, generation: u32) {
         self.owner = None;
         self.loose = None;
+        self.held = false;
         self.stale = Some(field(&self.record, 0, GEN_BITS));
         set_field(&mut self.record, 0, GEN_BITS, generation);
         set_bit(&mut self.record, HELD, false);
@@ -1010,13 +1018,128 @@ impl Props {
         }
     }
 
+    /// Objects still inside each other after `knock`: the ship turned into a
+    /// prop, or goes on pressing against one. Every game pushes the two apart
+    /// itself between two of the server's states, and each state put them back
+    /// in: the prop was seen in two or three places at once. The server's own
+    /// are moved out here, the lighter the further, but not into a wall: then
+    /// what presses on it gives way.
+    fn part(&mut self, now: Instant) {
+        #[cfg(test)]
+        if tests::NO_PART.get() {
+            return;
+        }
+        let christmas = self.xmas.is_some();
+        let (fury, sat) = (self.fury, self.xmas.as_ref().map(|_| super::xmas::SAT));
+        struct Thing {
+            place: (usize, usize),
+            b: Body,
+            shape: &'static Shape,
+            /// 1 / its weight, 0 if the server does not move it.
+            light: f32,
+            /// It moved or turned since the last look.
+            stirred: bool,
+            pushed: bool,
+            ship: bool,
+            /// A player's, out of their hand: their game has it bounce off,
+            /// and `knock` gave what it met its speed.
+            loose: bool,
+        }
+        let mut things = Vec::new();
+        for (set, s) in self.sets.iter().enumerate() {
+            for (entry, e) in s.entries.iter().enumerate().filter(|(_, e)| !e.broken) {
+                let n = entry_of(&e.record);
+                let special = |x: Option<u8>| s.id == FURY_SET && Some(n) == x;
+                let mut b = e.sim.map_or_else(|| e.body(), |s| s.0);
+                if bit(&e.record, ASLEEP) {
+                    (b.v, b.w) = ([0.0; 3], [0.0; 3]);
+                }
+                let shape = body::shape(christmas, s.id, n);
+                let light = if e.owner.is_none() && !special(sat) { 1.0 / shape.mass } else { 0.0 };
+                things.push(Thing { place: (set, entry), b, shape, light, stirred: e.lay != Some((b.p, b.q)), pushed: false, ship: special(Some(fury)), loose: e.owner.is_some() && !bit(&e.record, HELD) });
+            }
+        }
+        let walls = self.walls();
+        // More than once: one pushed out of the ship may be in the next one.
+        for _ in 0..4 {
+            let mut any = false;
+            for i in 0..things.len() {
+                for j in i + 1..things.len() {
+                    let (a, b) = (&things[i], &things[j]);
+                    let all = a.light + b.light;
+                    if all == 0.0 || !(a.stirred || b.stirred || a.pushed || b.pushed) {
+                        continue;
+                    }
+                    let Some((deep, n)) = a.b.overlap(a.shape, &b.b, b.shape).filter(|o| o.0 > TOUCHING) else { continue };
+                    any = true;
+                    // How fast they still go into each other where they touch.
+                    let at = b.b.corner(b.shape, n.map(|x| -x));
+                    let from_a: [f32; 3] = std::array::from_fn(|k| b.b.p[k] + at[k] - a.b.p[k]);
+                    let (va, vb) = (a.b.speed_at(from_a), b.b.speed_at(at));
+                    let into = if a.loose || b.loose { 0.0 } else { (0..3).map(|k| (va[k] - vb[k]) * n[k]).sum::<f32>().clamp(0.0, PROP_SPEED_MAX) };
+                    let moved = |t: &Thing, by: f32| Body { p: std::array::from_fn(|k| t.b.p[k] + n[k] * by), ..t.b };
+                    // Room to give way, not further into a wall than it is.
+                    let room = |t: &Thing, by: f32| {
+                        let to = moved(t, by);
+                        t.light > 0.0 && !walls.is_some_and(|w| w.blocked(t.b.p, to.p, 0.0)) && to.depth(walls, t.shape) <= t.b.depth(walls, t.shape) + 1e-3
+                    };
+                    let share = a.light / all;
+                    let share = match (room(a, -deep * share), room(b, deep * (1.0 - share))) {
+                        (true, true) => share,
+                        (_, false) if room(a, -deep) => 1.0,
+                        (false, _) if room(b, deep) => 0.0,
+                        _ => continue,
+                    };
+                    for (x, by) in [(i, -share), (j, 1.0 - share)] {
+                        if by == 0.0 {
+                            continue;
+                        }
+                        let t = &mut things[x];
+                        t.b = moved(t, by * deep);
+                        for k in 0..3 {
+                            t.b.v[k] = (t.b.v[k] + n[k] * into * by).clamp(-PROP_SPEED_MAX, PROP_SPEED_MAX);
+                        }
+                        t.pushed = true;
+                    }
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+        for t in things {
+            let e = &mut self.sets[t.place.0].entries[t.place.1];
+            e.lay = Some((t.b.p, t.b.q));
+            if !t.pushed {
+                continue;
+            }
+            e.write(&t.b);
+            e.was = Some(t.b.p);
+            e.touched = now;
+            e.fresh = FRESH;
+            set_bit(&mut e.record, ASLEEP, false);
+            if t.ship {
+                if let Some(f) = self.flight.as_mut() {
+                    (f.pos, f.vel) = (t.b.p.map(f64::from), t.b.v.map(f64::from));
+                } else {
+                    e.awake_until = Some(now + HOME_AWAKE);
+                }
+            } else {
+                e.sim = t.b.moving().then_some((t.b, now));
+                e.awake_until = e.sim.is_none().then(|| now + HOME_AWAKE);
+            }
+        }
+    }
+
     /// The christmas scripts' events since the last call, for every peer.
     pub fn take_events(&mut self) -> Vec<super::xmas::Event> {
         self.xmas.as_mut().map(|x| std::mem::take(&mut x.events)).unwrap_or_default()
     }
 
     /// The christmas cube sat: the server flies it unless a player has it in
-    /// a hand (native takes it back the moment they let go).
+    /// a hand (native takes it back the moment they let go). One only bumped
+    /// is its player's for `FURY_BACK`: taken back at once, it changed hands
+    /// again and again while they touched it, and was seen in both places.
     fn sat_step(&mut self, now: Instant) {
         use super::xmas::{Did, SAT};
         if self.xmas.is_none() {
@@ -1029,7 +1152,7 @@ impl Props {
             x.sat_taken = true;
             x.sat.carried(at, walls);
         }
-        self.release(|set, e| set == FURY_SET && entry_of(&e.record) == SAT && e.loose.is_some());
+        self.release(|set, e| set == FURY_SET && entry_of(&e.record) == SAT && e.loose.is_some_and(|t| e.held || now.saturating_duration_since(t) >= FURY_BACK));
         let ball = self.xmas.as_ref().and_then(|x| x.sat.ball()).and_then(|n| self.entry(n)).map(|e| position(&e.home));
         let Some(x) = self.xmas.as_mut() else { return };
         x.events.extend(x.timers.due(now));
@@ -1189,7 +1312,7 @@ impl Props {
         // before the new owner's first state.
         if let Some(e) = self.any_mut(set, entry) {
             if e.owner != Some(to) {
-                (e.owner, e.loose) = (Some(to), None);
+                (e.owner, e.loose, e.held) = (Some(to), None, false);
             }
             e.heard = Some(Instant::now());
             (e.sim, e.stale, e.awake_until) = (None, None, None);
@@ -1340,6 +1463,7 @@ impl Props {
         self.release(|set, e| set == FURY_SET && entry_of(&e.record) == fury && e.loose.is_some_and(|t| now.saturating_duration_since(t) >= FURY_BACK));
         self.fly_fury(walls, now);
         self.knock(now);
+        self.part(now);
     }
 
     fn fly_fury(&mut self, walls: Option<&Walls>, now: Instant) {
@@ -1443,6 +1567,7 @@ impl Props {
                 Some(e) if e.owner.is_none() && e.stale == Some(field(&record, 0, GEN_BITS)) => {}
                 Some(e) => {
                     e.loose = if bit(&record, HELD) { None } else { e.loose.filter(|_| e.owner == Some(from)).or(now) };
+                    e.held = bit(&record, HELD) || e.held && e.owner == Some(from);
                     e.stale = None;
                     e.record = record;
                     e.owner = Some(from);
@@ -1585,6 +1710,104 @@ impl Props {
 mod tests {
     use super::super::xmas;
     use super::*;
+
+    thread_local! {
+        /// Leaves `part` out: what the server did before it.
+        pub static NO_PART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The ship flown and turned against every loose object of its set, as a
+    /// player's hand swings it about: how many frames end with it inside one,
+    /// the most it is (m), and how often an object turns back.
+    fn fury_against_props(mk: fn() -> Props) -> (u32, f32, u32) {
+        let base = mk();
+        let (christmas, walls) = (base.xmas.is_some(), base.walls().unwrap());
+        // Not a broken snowball: it is hidden, and nothing hits it.
+        let ids: Vec<u8> = base.sets[0].entries.iter().filter(|e| !e.broken).map(|e| entry_of(&e.record)).filter(|&n| n != base.fury && n != base.fury_ctl && n != xmas::SAT && n != SHARED_ENTRY as u8).collect();
+        let (mut inside, mut most, mut back) = (0, 0.0f32, 0);
+        for n in ids {
+            for d in [[1.0f64, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
+                let mut p = mk();
+                let (fury, ctl) = (p.fury, p.fury_ctl);
+                let at = position(&p.entry(n).unwrap().record);
+                let from = [0, 1, 2].map(|k| at[k] - d[k] * 0.7);
+                if walls.first_hit(from.map(|x| x as f32), d.map(|x| x as f32 * 0.4)).is_some() {
+                    continue;
+                }
+                let ahead = xmas::facing(d, [0.0, 0.0, 0.0, 1.0]);
+                let ship = p.entry_mut(fury).unwrap();
+                set_position(&mut ship.record, from);
+                set_rotation(&mut ship.record, ahead);
+                let mut c = p.entry(ctl).unwrap().record;
+                set_bit(&mut c, HELD, true);
+                let t0 = Instant::now();
+                let mut lv = [0.0; 3];
+                for i in 1..(4 * 120u32) {
+                    // Half a turn to and fro each second about the up axis.
+                    let a = 0.8 * (f64::from(i) / 120.0 * std::f64::consts::TAU).sin();
+                    let (s, k) = (a / 2.0).sin_cos();
+                    let [x, y, z, w] = ahead;
+                    set_rotation(&mut c, [k * x + s * z, k * y + s * w, k * z - s * x, k * w - s * y]);
+                    p.observe(addr(), &message(&c));
+                    if i == 1 {
+                        p.fury_event(addr(), FURY_ENGINE_ON);
+                    }
+                    p.step(t0 + Duration::from_micros(8333 * u64::from(i)));
+                    let (ship, r) = (body_of(&p.entry(fury).unwrap().record), p.entry(n).unwrap().record);
+                    if let Some((deep, _)) = ship.overlap(body::shape(christmas, FURY_SET, fury), &body_of(&r), body::shape(christmas, FURY_SET, n)).filter(|o| o.0 > 0.004) {
+                        inside += 1;
+                        most = most.max(deep);
+                    }
+                    let v = velocity(&r);
+                    back += u32::from((0..3).map(|k| v[k] * lv[k]).sum::<f64>() < 0.0);
+                    lv = v;
+                }
+            }
+        }
+        (inside, most, back)
+    }
+
+    #[test]
+    fn the_fury_is_never_left_inside_a_prop() {
+        for (name, mk) in [("stock", Props::new as fn() -> Props), ("christmas", Props::christmas as fn() -> Props)] {
+            NO_PART.set(true);
+            let before = fury_against_props(mk);
+            NO_PART.set(false);
+            let after = fury_against_props(mk);
+            println!("{name}: (frames inside, deepest m, turns back) before {before:?}, now {after:?}");
+            assert!(before.0 > 50 && after.0 == 0, "{name}: {before:?} -> {after:?}");
+            assert!(after.2 <= before.2 + before.2 / 5 + 5, "{name}: it does not shake instead: {before:?} -> {after:?}");
+        }
+    }
+
+    /// How often an object was put back counts 0 to 14, as its touch
+    /// generation does: 15 means "none yet" to the game, which then lets the
+    /// object glide there instead of moving it at once.
+    #[test]
+    fn putting_back_never_counts_to_none() {
+        let mut p = Props::new();
+        let now = Instant::now();
+        for i in 1..40 {
+            let e = &mut p.sets[0].entries[0];
+            e.go_home(now);
+            assert_eq!(field(&e.record, PUT_BIT, 4), i % 15);
+        }
+    }
+
+    /// Bumped, not taken in a hand, the sat stays its player's for a second:
+    /// it does not change hands with every state.
+    #[test]
+    fn a_bumped_sat_does_not_change_hands_at_once() {
+        let mut p = Props::christmas();
+        let mut r = p.entry(xmas::SAT).unwrap().record;
+        set_field(&mut r, 0, GEN_BITS, 1);
+        let t = Instant::now();
+        p.observe(addr(), &message(&r));
+        p.step(t + Duration::from_millis(300));
+        assert!(p.entry(xmas::SAT).unwrap().owner.is_some());
+        p.step(t + Duration::from_millis(1100));
+        assert!(p.entry(xmas::SAT).unwrap().owner.is_none());
+    }
 
     /// The christmas lobby: its 36 objects, the Fury on 28 and 44, and the
     /// cube sat flown by the server (moving, awake, sent to everyone) until

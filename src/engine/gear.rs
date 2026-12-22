@@ -152,8 +152,15 @@ const PART_HEAD: u32 = 5;
 const HURT_ORDNANCE: u32 = 2;
 /// DETONATOR damage (native: 65 on a dummy, killed a player at 27).
 const DET_DAMAGE: f32 = 65.0;
-const DET_RADIUS: f64 = 1.5;
-/// A det's damage to a barrier at a distance: full to 1 m, then down to 40%
+/// Native's reach, to a body part's surface. Its smallest hit on a player is
+/// 45, which is `det_falloff` at 2.0 m, and in 21 recordings' 103 hits players
+/// were hit out to about 2.4 m from their middle (this was 1.5: a quarter of
+/// native's hits missed).
+const DET_RADIUS: f64 = 2.0;
+/// How far a body part's surface is from its middle, for a det: with it,
+/// `det_falloff` gives native's damage on players to within 2.6.
+const DET_PART_RADIUS: f32 = 0.4;
+/// A det's damage at a distance, on players and barriers: full to 1 m, then down to 40%
 /// at 3 m. Native's hits fit that: Surge (2026-11-21) took 101.79 off a
 /// barrier 1.93 m from the blast, Dyson 97 at about 2 m (a 2.5 m edge gave 88
 /// and 84).
@@ -161,7 +168,7 @@ const DET_FALLOFF_EDGE: f32 = 3.0;
 /// How far a det reaches barriers: past native's hits at 2 m, short of the
 /// barrier native left alone 2.93 m from a det (social lobby, 2026-12-08).
 const DET_BARRIER_REACH: f32 = 2.5;
-fn det_barrier_falloff(d: f32) -> f32 {
+fn det_falloff(d: f32) -> f32 {
     let f = if d <= 1.0 { 1.0 } else { 1.0 - 0.6 * ((d - 1.0) / (DET_FALLOFF_EDGE - 1.0)).clamp(0.0, 1.0) };
     DET_DAMAGE * f
 }
@@ -954,7 +961,12 @@ pub struct Gear {
     health_rows: std::collections::BTreeMap<u32, Vec<u8>>,
     /// What clients claim, checked (see `checks`).
     checks: super::checks::Checks,
-    /// Where each player's thrown ordnance is.
+    /// Where each thrown ordnance is, by magazine: a physics record's
+    /// component id is the magazine's own id. One player can have several out
+    /// (a mine lying still, a DRONE, the DETONATOR just thrown).
+    mag_at: HashMap<[u8; 8], ([f32; 3], Instant)>,
+    /// Where each player's last reported thrown ordnance is, whichever it was
+    /// (see `where_is`).
     thrown_at: HashMap<SocketAddr, [f32; 3]>,
     /// When each player's thrown ordnance last reported where it is.
     thrown_seen: HashMap<SocketAddr, Instant>,
@@ -969,9 +981,6 @@ pub struct Gear {
     tac_running: HashMap<SocketAddr, (Instant, [u8; 4])>,
     /// Each player's gun heat, as native's server sends it (see `HEAT_KEYS`).
     heat: HashMap<SocketAddr, GunHeat>,
-    /// Where it was before its last move, and whether it has stopped since
-    /// (stuck to a surface): a DETONATOR's blast does not go through that surface.
-    thrown_from: HashMap<SocketAddr, ([f32; 3], bool)>,
     fields: Vec<Field>,
     /// Each player's own heal bubble parameters (`HealBubbleParamUpdate`,
     /// one per bubble: REPAIR MATRIX, OVERCHARGE, a third), and each player's
@@ -1097,13 +1106,13 @@ impl Gear {
             replay_now: None,
             health_rows: std::collections::BTreeMap::new(),
             checks: super::checks::Checks::default(),
+            mag_at: HashMap::new(),
             thrown_at: HashMap::new(),
             thrown_seen: HashMap::new(),
             spawned_at: HashMap::new(),
             owed_refund: HashMap::new(),
             tac_running: HashMap::new(),
             heat: HashMap::new(),
-            thrown_from: HashMap::new(),
             fields: Vec::new(),
             bubbles: HashMap::new(),
             bubble_owner: HashMap::new(),
@@ -1321,7 +1330,7 @@ impl Gear {
             if m.item != ITEM_DRONE || !m.ending || self.area_health.get(mag).is_some_and(|h| *h <= 0.0) || !self.may_hurt(Some(from), m.thrower) {
                 continue;
             }
-            let Some(&p) = self.thrown_at.get(&m.thrower) else { continue };
+            let Some(p) = self.where_is(mag, m.thrower) else { continue };
             let rel = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
             let t = rel[0] * dir[0] + rel[1] * dir[1] + rel[2] * dir[2];
             if !(0.0..=DRONE_SHOT_RANGE).contains(&t) {
@@ -1522,17 +1531,21 @@ impl Gear {
         b
     }
 
-    /// A client's 64-byte physics update: its body, or its thrown ordnance.
+    /// A client's physics update: its body (one record), or its thrown
+    /// ordnance (a record for each one moving: two out make 96 bytes).
     pub fn observe_physics(&mut self, from: SocketAddr, d: &[u8]) {
         self.observe_physics_at(from, d, Instant::now());
     }
 
     fn observe_physics_at(&mut self, from: SocketAddr, d: &[u8], now: Instant) {
-        if d.len() != 64 {
+        if d.len() < 64 {
             return;
         }
-        let pos = transform(d);
         if d[4..8] == BODY_OBJECT {
+            if d.len() != 64 {
+                return;
+            }
+            let pos = transform(d);
             if self.in_combat(&from) {
                 self.checks.moved(from, pos, now);
                 let h = self.history.entry(from).or_default();
@@ -1549,15 +1562,29 @@ impl Gear {
                 l.respawned = None;
             }
         } else if d[4..8] == self.space[..4] {
-            self.thrown_seen.insert(from, now);
-            if let Some(last) = self.thrown_at.insert(from, pos) {
-                if dist(last, pos) > STILL {
-                    self.thrown_from.insert(from, (last, false));
-                } else if let Some(f) = self.thrown_from.get_mut(&from) {
-                    f.1 = true;
+            for (id, pos) in records(d) {
+                // Only magazines this player has out (the id is the client's word).
+                if self.mags.get(&id).is_some_and(|m| m.thrower == from) {
+                    self.mag_at.insert(id, (pos, now));
                 }
+                self.thrown_seen.insert(from, now);
+                self.thrown_at.insert(from, pos);
             }
         }
+    }
+
+    /// Where ordnance `mag` of `thrower`'s is: its own last report, else the
+    /// last position of anything they threw.
+    fn where_is(&self, mag: &[u8; 8], thrower: SocketAddr) -> Option<[f32; 3]> {
+        self.mag_at.get(mag).map(|(p, _)| *p).or_else(|| self.thrown_at.get(&thrower).copied())
+    }
+
+    /// `where_is`, but never where the thrower's earlier ordnance lay.
+    fn own_spot(&self, mag: &[u8; 8], thrower: SocketAddr) -> Option<[f32; 3]> {
+        self.mag_at.get(mag).map(|(p, _)| *p).or_else(|| {
+            let p = *self.thrown_at.get(&thrower)?;
+            self.mags.get(mag).is_none_or(|m| m.at_spawn != Some(p)).then_some(p)
+        })
     }
 
     /// A player is gone: what the others must be told (their stations freed).
@@ -1588,7 +1615,8 @@ impl Gear {
         self.spawned_at.remove(&who);
         self.owed_refund.remove(&who);
         self.tac_running.remove(&who);
-        self.thrown_from.remove(&who);
+        let mags = &self.mags;
+        self.mag_at.retain(|k, _| mags.get(k).is_some_and(|m| m.thrower != who));
         self.bubble_owner.remove(&who);
         self.lives.remove(&who);
         self.drains.retain(|d| d.who != who);
@@ -1632,9 +1660,10 @@ impl Gear {
     /// 0x22469e4): every body part the blast reaches is scored as
     /// `falloff(distance to that part) x the part's damage table multiplier`
     /// (`CalculateTotalDamage`), and the best part is the hit. Only the head is
-    /// tracked here, so the parts stand at fixed heights below it.
-    fn part_damage(&self, who: SocketAddr, at: [f32; 3], falloff: &dyn Fn(f32) -> f32, table: &str) -> (f32, &'static str) {
-        let Some((_, head)) = self.bodies.get(&who) else { return (falloff(f32::MAX), "torso") };
+    /// tracked here, so the parts stand at fixed heights below it. `head` is
+    /// where the victim was hit, which with lag compensation is not where they
+    /// are now: worked out from there, a blast that hit could do no damage.
+    fn part_damage(&self, head: [f32; 3], at: [f32; 3], falloff: &dyn Fn(f32) -> f32, table: &str) -> (f32, &'static str) {
         let w = if self.in_match { combat_weapons() } else { weapons() };
         let mult = |part: &str| w.pointer(&format!("/damage_table/{table}/{part}")).and_then(Value::as_f64).map_or(1.0, |m| m as f32);
         BODY_PARTS
@@ -1701,10 +1730,14 @@ impl Gear {
             }
         }
         // The lobby's training dummies (none in a match).
-        // Each is hit at its nearest part; the distance is to the part's surface.
+        // Each is hit at its nearest part in sight (native tries every one); the distance is to the part's surface.
         for (parts, code) in DUMMIES.iter().filter(|_| !self.in_match) {
-            let Some((p, d)) = parts.iter().map(|p| (*p, dist(at, *p))).min_by(|a, b| a.1.total_cmp(&b.1)) else { continue };
-            if d <= radius + DUMMY_PART_RADIUS && !self.blocked_in(at, p, through_walls) {
+            let near = parts
+                .iter()
+                .map(|p| (*p, dist(at, *p)))
+                .filter(|(p, d)| *d <= radius + DUMMY_PART_RADIUS && !self.blocked_in(at, *p, through_walls))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((p, d)) = near {
                 v.push((NO_PLAYER, p, (d - DUMMY_PART_RADIUS).max(0.0), None, *code));
             }
         }
@@ -1712,7 +1745,7 @@ impl Gear {
         for (i, p) in WAR_ROOM_DUMMIES.iter().enumerate().filter(|_| self.in_match) {
             let d = dist(at, *p);
             if d <= radius + WAR_ROOM_DUMMY_RADIUS && !self.blocked_in(at, *p, through_walls) {
-                v.push((NO_PLAYER, *p, d, None, WAR_ROOM_CODE | i as u32));
+                v.push((NO_PLAYER, *p, (d - WAR_ROOM_DUMMY_RADIUS).max(0.0), None, WAR_ROOM_CODE | i as u32));
             }
         }
         v
@@ -2340,11 +2373,7 @@ impl Gear {
     }
 
     /// One explosion: `ExplosionPlayerDamage` per victim, else `NothingHit`.
-    fn explode(&self, kind: [u8; 8], id: [u8; 8], at: [f32; 3], radius: f32, by: SocketAddr) -> (Vec<Out>, Vec<Hit>) {
-        self.explode_on(kind, id, at, radius, by, BODY_RADIUS)
-    }
-
-    /// `explode`, a player reached `body` beyond `radius`.
+    /// A player is reached `body` beyond `radius`.
     fn explode_on(&self, kind: [u8; 8], id: [u8; 8], at: [f32; 3], radius: f32, by: SocketAddr, body: f32) -> (Vec<Out>, Vec<Hit>) {
         let space = self.space;
         let hits = self.victims_lagged(at, radius, Some(by), false, true, body);
@@ -2580,6 +2609,7 @@ impl Gear {
             DEPOSIT_MAGAZINE if d.len() == 16 => {
                 debug!(%from, mag = %hex8(arr8(d, 8)), "ordnance put back");
                 self.mags.remove(&arr8(d, 8));
+                self.mag_at.remove(&arr8(d, 8));
                 self.mines.retain(|m| m.mag != arr8(d, 8));
                 vec![out(To::Others, ty, d)]
             }
@@ -2780,7 +2810,7 @@ impl Gear {
                 for (_, pos, dd, who, code) in hits {
                     let own = who == Some(from);
                     let base = match who {
-                        Some(a) if !comet => self.part_damage(a, at, &|d: f32| damage((d - ROCKET_PART_RADIUS).max(0.0)), table).0,
+                        Some(_) if !comet => self.part_damage(head_of(pos), at, &|d: f32| damage((d - ROCKET_PART_RADIUS).max(0.0)), table).0,
                         // A dummy part in a COMET blast's radius takes its
                         // whole splash, 21 at the shot's full 60 and in step
                         // with the shot's damage (native: 10.5 off a 30, 10.913
@@ -2845,19 +2875,21 @@ impl Gear {
                 }
                 let thrown = self.mags.get(&id).filter(|m| !m.ending && state == MAG_THROWN).map(|m| (m.item, m.thrower));
                 if let Some((item, thrower)) = thrown
-                    && let Some(at) = self.thrown_at.get(&thrower).copied()
+                    && let Some(at) = self.where_is(&id, thrower)
                 {
                     if item == ITEM_DET {
                         // Native sends the blast on its next frame (9-30 ms
                         // after the client's word, server recordings).
                         let blast_at = now + frame_dt();
                         let mut blast = Vec::new();
-                        // Reach: grenade_properties.det.radius (native hit only
-                        // what was within about 0.4 m; 3 m caught bystanders).
+                        // Reach: grenade_properties.det.radius, else native's
+                        // (`DET_RADIUS`). The map's walls and barriers shield,
+                        // nothing else does: native has no rule of its own
+                        // for a det stuck to a surface.
                         // One blast event, at the nearest victim: one per victim
                         // drew several blasts.
                         let radius = weapons().pointer("/grenade_properties/det/radius").and_then(Value::as_f64).unwrap_or(DET_RADIUS) as f32;
-                        let (mut o, mut hits) = self.explode(EX_DET, id, at, radius, thrower);
+                        let (mut o, mut hits) = self.explode_on(EX_DET, id, at, radius, thrower, DET_PART_RADIUS);
                         // Where the blast went off, as the server knows it:
                         // the DET's last position report, how old it is, and
                         // whether it came after the DET was spawned (else the
@@ -2865,26 +2897,14 @@ impl Gear {
                         let nearest = DUMMIES.iter().filter(|_| !self.in_match).flat_map(|(ps, _)| ps.iter()).map(|p| dist(at, *p)).fold(f32::INFINITY, f32::min);
                         debug!(
                             %thrower,
-                            age_ms = self.thrown_seen.get(&thrower).map(|t| now.saturating_duration_since(*t).as_millis()),
+                            own_reports = self.mag_at.contains_key(&id),
+                            age_ms = self.mag_at.get(&id).map(|x| x.1).or_else(|| self.thrown_seen.get(&thrower).copied()).map(|t| now.saturating_duration_since(t).as_millis()),
                             since_spawn = self.mags.get(&id).is_none_or(|m| m.at_spawn != Some(at)),
                             nearest_dummy_m = nearest,
                             hits = hits.len(),
                             distances = ?hits.iter().map(|h| h.2).collect::<Vec<_>>(),
                             "DETONATOR went off"
                         );
-                        // Stuck to a wall, it does not hurt the far side.
-                        if let Some(&(from_pos, true)) = self.thrown_from.get(&thrower) {
-                            let before = hits.len();
-                            hits.retain(|h| !behind_surface(at, from_pos, h.3.and_then(|a| self.bodies.get(&a)).map_or(h.1, |b| b.1)));
-                            if hits.len() != before {
-                                debug!(%thrower, behind = before - hits.len(), "DETONATOR: victims behind the surface it stuck to, not hit");
-                                o = if hits.is_empty() {
-                                    vec![out(To::All, EXPLOSION_NOTHING_HIT, &[space.as_slice(), &EX_DET, &id].concat())]
-                                } else {
-                                    Vec::new()
-                                };
-                            }
-                        }
                         hits.sort_by(|x, y| x.2.total_cmp(&y.2));
                         if !hits.is_empty() {
                             o.truncate(0);
@@ -2892,19 +2912,20 @@ impl Gear {
                         }
                         // Barriers: native's dets broke Dyson's 101s outright
                         // (65 x 2.15) and left one 2 m off at 4 (97 taken).
-                        let walls = self.splash_barriers(thrower, EX_DET, id, at, radius.max(DET_BARRIER_REACH), "det", &det_barrier_falloff, now);
-                        blast.extend(self.blast_mines(thrower, at, radius.max(DET_BARRIER_REACH), &det_barrier_falloff, now));
+                        let walls = self.splash_barriers(thrower, EX_DET, id, at, radius.max(DET_BARRIER_REACH), "det", &det_falloff, now);
+                        blast.extend(self.blast_mines(thrower, at, radius.max(DET_BARRIER_REACH), &det_falloff, now));
                         if !walls.is_empty() && hits.is_empty() {
                             o.retain(|x| x.ty != EXPLOSION_NOTHING_HIT);
                         }
                         blast.extend(o);
                         blast.extend(walls);
-                        for (_, pos, _, who, code) in hits {
+                        for (_, pos, dd, who, code) in hits {
                             if who.is_none() {
-                                blast.push(out(To::Sender, TRACKED_DAMAGE, &marker(&space, ITEM_DET, DET_DAMAGE, pos, code)));
+                                blast.push(out(To::Sender, TRACKED_DAMAGE, &marker(&space, ITEM_DET, det_falloff(dd), pos, code)));
                             }
                             if let Some(a) = who {
-                                blast.extend(self.hurt(a, DET_DAMAGE, HURT_ORDNANCE, pos, ITEM_DET, Some(thrower)));
+                                let amount = self.part_damage(head_of(pos), at, &|d: f32| det_falloff((d - DET_PART_RADIUS).max(0.0)), "det").0;
+                                blast.extend(self.hurt(a, amount, HURT_ORDNANCE, pos, ITEM_DET, Some(thrower)));
                             }
                         }
                         self.later.extend(blast.into_iter().map(|o| (blast_at, thrower, o)));
@@ -2926,7 +2947,7 @@ impl Gear {
                 {
                     m.ending = true;
                     let (owner, thrower, item) = (m.owner, m.thrower, m.item);
-                    let own = self.thrown_at.get(&thrower).copied().filter(|p| self.mags.get(&id).is_none_or(|m| m.at_spawn != Some(*p)));
+                    let own = self.own_spot(&id, thrower);
                     if let Some(at) = own.or_else(|| self.bodies.get(&thrower).map(|b| b.1)) {
                         v.extend(self.burst_heal(thrower, at));
                     }
@@ -2964,7 +2985,7 @@ impl Gear {
                             // Where: this one's own thrown position if it sent
                             // any, else its thrower (an older grenade's spot
                             // healed nobody near the player).
-                            let own = self.thrown_at.get(&thrower).copied().filter(|p| self.mags.get(&id).is_none_or(|m| m.at_spawn != Some(*p)));
+                            let own = self.own_spot(&id, thrower);
                             let at = own.or_else(|| self.bodies.get(&thrower).map(|b| b.1));
                             if let Some(at) = at {
                                 v.extend(self.burst_heal(thrower, at));
@@ -3171,9 +3192,9 @@ impl Gear {
         // Until it arms it may still be flying: follow the thrown position.
         for m in &mut self.mines {
             if (m.at.is_none() || now < m.armed_at)
-                && let Some(p) = self.thrown_at.get(&m.thrower)
+                && let Some(p) = self.mag_at.get(&m.mag).map(|x| x.0).or_else(|| self.thrown_at.get(&m.thrower).copied())
             {
-                m.at = Some(*p);
+                m.at = Some(p);
             }
         }
         let enemy_near = |g: &Gear, m: &Mine, r: f32| -> Vec<Hit> {
@@ -3269,7 +3290,7 @@ impl Gear {
             .map(|(k, m)| (*k, m.thrower))
             .collect();
         for (mag, thrower) in drones {
-            let Some(p) = self.thrown_at.get(&thrower).copied() else { continue };
+            let Some(p) = self.where_is(&mag, thrower) else { continue };
             let d = dist(at, p);
             if d > reach || !self.may_hurt(Some(by), thrower) || self.blocked_in(at, p, through_walls) {
                 continue;
@@ -3549,13 +3570,16 @@ impl Gear {
             // A STUN FIELD rolls with its grenade for its whole life. Kept
             // where it opened, it stunned players at that spot (often the
             // thrower's hand) seconds after the field had rolled away.
-            // Only while the thrower has taken no newer ordnance (their thrown
-            // position is then that one's), and never more than a grenade can
+            // By its own reports; without any, only while the thrower has taken
+            // no newer ordnance (their thrown position is then that one's), and never more than a grenade can
             // roll in a tick or two: a field left still for seconds used to
             // jump to wherever the thrower's next item was and stun there.
             if f.kind == EX_STUN
-                && self.spawned_at.get(&f.thrower).is_none_or(|t| *t <= f.start)
-                && let Some(&p) = self.thrown_at.get(&f.thrower)
+                && let Some(p) = match self.mag_at.get(&f.mag) {
+                    Some((p, _)) => Some(*p),
+                    None if self.spawned_at.get(&f.thrower).is_none_or(|t| *t <= f.start) => self.thrown_at.get(&f.thrower).copied(),
+                    None => None,
+                }
                 && p != f.at
             {
                 let dt = now.saturating_duration_since(f.moved).as_secs_f32().min(STUN_FOLLOW_MAX_DT);
@@ -3670,6 +3694,7 @@ impl Gear {
                 let gone = arr8(&o.body, 0);
                 self.drone_rays.retain(|(d, _), _| *d != gone);
                 self.mags.remove(&arr8(&o.body, 0));
+                self.mag_at.remove(&arr8(&o.body, 0));
                 self.area_health.remove(&arr8(&o.body, 0));
             }
         }
@@ -3862,11 +3887,6 @@ fn heal_setting(k: &str, def: f64) -> f32 {
     weapons().pointer(&format!("/ability_properties/heal/{k}")).and_then(Value::as_f64).unwrap_or(def) as f32
 }
 
-/// A thrown object moving less than this between updates has stopped.
-const STILL: f32 = 0.01;
-/// Within this of a stuck DETONATOR a player is hit whichever side they are
-/// on (native hit what was within about 0.4 m, a det stuck on a player too).
-const DET_CLOSE: f32 = 0.5;
 /// A blast's line of sight leaves out 15 cm at each end (the surface the blast
 /// sits on, or the mine on one), and is tested to a player's head and to a
 /// point this far below it.
@@ -3881,25 +3901,9 @@ const DRONE_SHOT_RANGE: f32 = 150.0;
 /// A shot-down DRONE's destroy follows its used state this much later.
 const DRONE_DOWN_DESTROY: Duration = Duration::from_millis(200);
 const BLAST_BODY_BELOW: f32 = 0.7;
-/// How far past the surface a stuck DETONATOR's blast still reaches.
-const DET_SURFACE_SLACK: f32 = 0.1;
-
-/// Whether a player (head at `head`) is on the far side of the surface a thrown
-/// object stuck to at `at`, having come from `from`: the surface faces back
-/// along its flight, so the near point of their body lies ahead of it.
-fn behind_surface(at: [f32; 3], from: [f32; 3], head: [f32; 3]) -> bool {
-    let dir = [at[0] - from[0], at[1] - from[1], at[2] - from[2]];
-    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
-    if len < STILL {
-        return false;
-    }
-    let y = at[1].clamp(head[1] - BODY_HEIGHT, head[1]);
-    let near = [head[0], y, head[2]];
-    if dist(at, near) <= DET_CLOSE {
-        return false;
-    }
-    let ahead = ((near[0] - at[0]) * dir[0] + (near[1] - at[1]) * dir[1] + (near[2] - at[2]) * dir[2]) / len;
-    ahead > DET_SURFACE_SLACK
+/// The tracked head position of a player hit at `pos` (`Hit`'s second field).
+fn head_of(pos: [f32; 3]) -> [f32; 3] {
+    [pos[0], pos[1] + BODY_DROP, pos[2]]
 }
 
 fn body_dist(at: [f32; 3], head: [f32; 3]) -> f32 {
@@ -3928,15 +3932,25 @@ pub fn in_brawler_room(p: [f32; 3]) -> bool {
 /// Position in a 64-byte physics update: three 19-bit millimetre fields from bit 267.
 
 fn transform(d: &[u8]) -> [f32; 3] {
-    let field = |bit: usize| {
-        let mut v = 0u32;
-        for k in 0..19 {
-            let i = bit + k;
-            v |= u32::from((d[i >> 3] >> (i & 7)) & 1) << k;
-        }
-        (v as i32 - 250_000) as f32 / 1000.0
-    };
-    [field(267), field(286), field(305)]
+    records(d).next().map_or([0.0; 3], |(_, p)| p)
+}
+
+/// A `SR15NetPhysicsSimStateEvent`'s records: each one's component id (for
+/// thrown ordnance, its magazine) and position. 284 bits each after the
+/// 24-byte header, which gives their count (x 80) at 16: flags 11 bits, the
+/// id 64, then three 19-bit millimetre fields.
+fn records(d: &[u8]) -> impl Iterator<Item = ([u8; 8], [f32; 3])> + '_ {
+    const HEAD: usize = 24 * 8;
+    const RECORD: usize = 284;
+    let bits = move |at: usize, n: usize| (0..n).fold(0u64, |v, k| v | u64::from((d[(at + k) >> 3] >> ((at + k) & 7)) & 1) << k);
+    let room = (d.len() * 8).saturating_sub(HEAD) / RECORD;
+    let n = d.get(16..20).map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4")) as usize / 80);
+    // One record is read whatever the count says, as before.
+    (0..n.max(1).min(room)).map(move |i| {
+        let at = HEAD + RECORD * i;
+        let mm = |k: usize| (bits(at + 75 + 19 * k, 19) as i32 - 250_000) as f32 / 1000.0;
+        (bits(at + 11, 64).to_le_bytes(), [mm(0), mm(1), mm(2)])
+    })
 }
 
 /// `ExplosionPlayerDamage`: `[area][kind][position 12][u32 0][victim][explosion id]`.
@@ -5809,19 +5823,134 @@ mod tests {
         assert_eq!(cheat_death(), Duration::from_secs(5));
     }
 
-    /// A DETONATOR stuck to a wall (it flew in, then stopped) hurts the side
-    /// it came from, not a player behind the wall; one in the open, or a
-    /// player right on it, is hit.
+    /// A DETONATOR on a wall hurts a player on its own side, not one behind the
+    /// wall: the map's walls decide, whichever way it flew in. (A rule of ours
+    /// left out everyone ahead of its flight, players in front of one that had
+    /// landed at their feet too, which native hit.)
     #[test]
-    fn detonator_stuck_to_a_wall_does_not_hit_through_it() {
-        let head = |x: f32| [x, 1.7, 0.0];
-        // Flew along +x into a wall at x = 0.
-        let (at, from) = ([0.0, 1.0, 0.0], [-0.3, 1.05, 0.0]);
-        assert!(behind_surface(at, from, head(1.0)), "the far side");
-        assert!(!behind_surface(at, from, head(-1.0)), "the near side");
-        assert!(!behind_surface(at, from, head(0.3)), "right on it");
-        // Thrown onto the floor: players around and above it are hit.
-        assert!(!behind_surface([0.0, 0.0, 0.0], [0.0, 0.3, 0.2], head(1.2)));
+    fn detonator_on_a_wall_hits_its_own_side_only() {
+        let (mut g, me, them, _) = two_in_the_area();
+        g.set_match(super::super::combat::LEVEL_COMBUSTION);
+        let w = super::super::walls::of(super::super::combat::LEVEL_COMBUSTION).expect("walls");
+        let mut tried = 0;
+        for i in (0..20_000).step_by(37) {
+            let (c, n) = w.face(i);
+            if n[1].abs() > 0.1 {
+                continue;
+            }
+            let off = |k: f32| [c[0] + n[0] * k, c[1] + 0.35, c[2] + n[2] * k];
+            let (at, front, back) = ([c[0] + n[0] * 0.05, c[1], c[2] + n[2] * 0.05], off(1.2), off(-1.2));
+            // A free-standing spot: the near side open, a solid wall behind.
+            if g.line_blocked(at, front, BLAST_SKIP) || g.reaches(at, back) {
+                continue;
+            }
+            tried += 1;
+            let mut hit = |head: [f32; 3]| {
+                g.history.clear();
+                g.bodies.insert(them, (1, head));
+                g.victims(at, DET_RADIUS as f32, Some(me)).iter().any(|h| h.3 == Some(them))
+            };
+            assert!(hit(front), "its own side, {i}");
+            assert!(!hit(back), "through the wall, {i}");
+        }
+        assert!(tried > 5, "{tried}");
+    }
+
+    /// `n` thrown objects in one physics message, as native packs them.
+    fn thrown(records: &[([u8; 8], [f32; 3])]) -> Vec<u8> {
+        let mut b = vec![0u8; (24 * 8 + 284 * records.len()).div_ceil(64) * 8];
+        b[4..8].copy_from_slice(&AREA_OBJECT);
+        b[16..20].copy_from_slice(&(80 * records.len() as u32).to_le_bytes());
+        for (i, (id, p)) in records.iter().enumerate() {
+            let at = 24 * 8 + 284 * i;
+            let mut put = |bit: usize, n: usize, v: u64| {
+                for k in 0..n {
+                    b[(at + bit + k) >> 3] |= (((v >> k) & 1) as u8) << ((at + bit + k) & 7);
+                }
+            };
+            put(11, 64, u64::from_le_bytes(*id));
+            for (k, x) in p.iter().enumerate() {
+                put(75 + 19 * k, 19, ((x * 1000.0).round() as i32 + 250_000) as u64);
+            }
+        }
+        b
+    }
+
+    /// The recorded packet's component id is the magazine's own.
+    #[test]
+    fn a_thrown_objects_id_is_its_magazine() {
+        let d = unhex("0000000026452bfc7bbd3e1600000000500000000000000000309c253878910aaca4d7a392f582dba6c2c067376814e65a8a2619aa89a332f5d0e70600000000");
+        let got: Vec<_> = records(&d).collect();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0.as_slice(), unhex("86b304072f528195"));
+        let two = thrown(&[([1; 8], [1.5, -2.25, 30.0]), ([2; 8], [-100.0, 7.125, 0.0])]);
+        assert_eq!(two.len(), 96, "native's size for two");
+        assert_eq!(records(&two).collect::<Vec<_>>(), [([1; 8], [1.5, -2.25, 30.0]), ([2; 8], [-100.0, 7.125, 0.0])]);
+        assert_eq!(records(&d[..63]).count(), 1);
+        assert_eq!(records(&d[..40]).count(), 0);
+    }
+
+    /// A DETONATOR goes off where it is, with another of its thrower's things
+    /// (a mine lying still, a DRONE) reporting in the same message or after it.
+    #[test]
+    fn detonator_goes_off_at_its_own_spot() {
+        let (mut g, me, them, t0) = two_in_the_area();
+        let (det, other) = ("ee03a6cdb19a7f51", "ee03a6cdb19a7f52");
+        for (mag, item) in [(other, "e9f091a8b1d0e8c8"), (det, "fee794a8b1d0e8c8")] {
+            g.on_message(me, SPAWN_MAGAZINE, &unhex(&format!("f234d5099974113f01000000cd5e5f4048d8d3bd692f45c2{item}{mag}")), t0);
+        }
+        let (d, o) = (arr8(&unhex(det), 0), arr8(&unhex(other), 0));
+        let (spot, far) = ([45.4, 1.2, -25.3], [60.0, 1.0, -25.3]);
+        g.observe_physics(me, &thrown(&[(d, spot), (o, far)]));
+        g.observe_physics(me, &thrown(&[(o, far)]));
+        // Somebody else's word on it counts for nothing.
+        g.observe_physics(them, &thrown(&[(d, far)]));
+        g.on_message(me, MAGAZINE_STATE, &unhex(&format!("26452bfcf77799cb{det}a9509fd4dfc72de3")), t0);
+        let v = g.due(t0 + Duration::from_millis(20));
+        assert!(v.iter().any(|(_, o)| o.ty == HEALTH_BROADCAST), "{v:?}");
+    }
+
+    /// Native's DETONATOR hits by distance: 65 on a player close by, 54 to 60
+    /// at 1.7 m, 45 to 50 at 2.2-2.4 m, none past that.
+    #[test]
+    fn detonator_damage_falls_off_like_native() {
+        let blast = |x: f32| {
+            let (mut g, me, them, t0) = two_in_the_area();
+            g.teams.insert(me, 0);
+            g.teams.insert(them, 1);
+            let mag = "ee03a6cdb19a7f51";
+            g.on_message(me, SPAWN_MAGAZINE, &unhex(&format!("f234d5099974113f01000000cd5e5f4048d8d3bd692f45c2fee794a8b1d0e8c8{mag}")), t0);
+            let head = g.bodies[&them].1;
+            // Level with the torso.
+            g.observe_physics(me, &thrown(&[(arr8(&unhex(mag), 0), [head[0] + x, head[1] - 0.5, head[2]])]));
+            g.on_message(me, MAGAZINE_STATE, &unhex(&format!("26452bfcf77799cb{mag}a9509fd4dfc72de3")), t0);
+            g.due(t0 + Duration::from_millis(20));
+            g.lives.get(&them).map_or(0.0, |l| FULL_HEALTH - l.health)
+        };
+        assert!((blast(0.8) - 65.0).abs() < 0.01, "{}", blast(0.8));
+        assert!((54.0..60.0).contains(&blast(1.7)), "{}", blast(1.7));
+        assert!((45.0..50.0).contains(&blast(2.3)), "{}", blast(2.3));
+        assert_eq!(blast(2.5), 0.0);
+    }
+
+    /// A METEOR that hits where its shooter saw the victim does the damage of
+    /// that spot, not of where the victim is by now (nothing at all).
+    #[test]
+    fn splash_damage_is_worked_out_where_it_hit() {
+        let (mut g, me, them, t0) = two_in_the_area();
+        g.set_match(super::super::combat::LEVEL_GAUSS);
+        g.teams.insert(me, 0);
+        g.teams.insert(them, 1);
+        g.history.clear();
+        for k in 0..=25 {
+            // 10 m/s away along x.
+            g.observe_physics_at(them, &body(1, [44_100 + 100 * k, 1_870, -25_300]), t0 + Duration::from_millis(10 * k as u64));
+        }
+        g.set_ping(me, Duration::from_millis(150));
+        let v = g.on_message(me, ACTIVATE_EXPLOSION, &explosion([44.1, 1.6, -25.3]), t0 + Duration::from_millis(250));
+        assert!(v.iter().any(|o| o.ty == HEALTH_BROADCAST), "{v:?}");
+        let lost = FULL_HEALTH - g.lives[&them].health;
+        assert!(lost >= 39.9, "right on them on the shooter's screen: {lost}");
     }
 
     /// The shield (native Fission, 2026-11-16): a full-charge COMET head hit
