@@ -388,6 +388,12 @@ struct Peer {
     relay_paced: u32,
     /// The player changed their loadout here: it is saved once more as they leave.
     loadout_changed: bool,
+    /// What they changed here: each slot's symbol and its latest item. Only
+    /// this is saved. The rest of the loadout is what their game came in
+    /// with, which can be older than what the backend has.
+    loadout_edits: Vec<(u64, u64)>,
+    /// They changed their jersey number here (else a save leaves it alone).
+    jersey_edited: bool,
     /// A loadout we could not read was logged (once per player).
     loadout_unreadable_logged: bool,
     /// When the player last edited their loadout, and how many of the
@@ -610,13 +616,23 @@ fn is_body_state(ty: u64) -> bool {
 }
 
 impl Peer {
-    /// The player edited their loadout (or jersey) at `now`: saved shortly,
-    /// again at each of [`LOADOUT_RESAVES`] after it, and as they leave.
+    /// The player edited their loadout (or jersey) at `now`: saved at once,
+    /// again at each of [`LOADOUT_RESAVES`] after it, and as they leave. A
+    /// save already due keeps its time, so a run of edits is saved as it goes.
     fn loadout_edited(&mut self, now: Instant) {
-        self.loadout_save_at = Some(now + LOADOUT_SAVE_DELAY);
+        self.loadout_save_at.get_or_insert(now + LOADOUT_SAVE_DELAY);
         self.loadout_changed = true;
         self.loadout_edited_at = Some(now);
         self.loadout_resaves_left = LOADOUT_RESAVES.len();
+    }
+
+    /// The player put `item` in `slot_type`.
+    fn equipped(&mut self, slot_type: u64, item: u64, now: Instant) {
+        match self.loadout_edits.iter_mut().find(|(s, _)| *s == slot_type) {
+            Some(e) => e.1 = item,
+            None => self.loadout_edits.push((slot_type, item)),
+        }
+        self.loadout_edited(now);
     }
 
     /// When the next re-save of an edited loadout is due.
@@ -688,6 +704,8 @@ impl Peer {
             relay_early: 0,
             relay_paced: 0,
             loadout_changed: false,
+            loadout_edits: Vec::new(),
+            jersey_edited: false,
             loadout_unreadable_logged: false,
             loadout_edited_at: None,
             loadout_resaves_left: 0,
@@ -2260,21 +2278,23 @@ fn key32(v: &[u8]) -> [u8; 32] {
     k
 }
 
-/// A save-loadout report for the backend, from a peer's latest loadout.
+/// A save-loadout report for the backend: what the player changed here. Every
+/// backend keeps the slots (and the number) a save does not name.
 fn loadout_save(lobby: &str, p: &Peer, why: &str) -> Option<pb::Envelope> {
-    let slot = p.slot?;
-    let Some(inst) = msg::parse_loadout(p.loadout.as_deref()?) else {
-        warn!(slot, "could not read a changed loadout");
+    if p.loadout_edits.is_empty() && !p.jersey_edited {
         return None;
-    };
-    debug!(slot, entrant = %p.entrant_id, items = inst.items.len(), why, "saving loadout to the backend");
+    }
+    let slot = p.slot?;
+    let items: Vec<_> = p.loadout_edits.iter().map(|&(slot_type, equipped_item)| pb::LoadoutItem { slot_type, equipped_item }).collect();
+    debug!(slot, entrant = %p.entrant_id, items = items.len(), why, "saving loadout to the backend");
+    let instance_name = p.loadout.as_deref().and_then(msg::parse_loadout).map_or(msg::LOADOUT_UNIFIED, |l| l.instance_name);
     Some(env(Em::GameServerSaveLoadout(pb::GameServerSaveLoadoutMessage {
         lobby_session_id: lobby.to_string(),
         entrant_id: p.entrant_id.to_string(),
         loadout_slot: slot as i32,
-        // -1: not known here; nakama then keeps the number it has (0 overwrote it).
-        jersey_number: p.jersey.map_or(-1, |n| n as i32),
-        loadout_instances: vec![inst],
+        // -1: not changed here; nakama then keeps the number it has (0 overwrote it).
+        jersey_number: p.jersey.filter(|_| p.jersey_edited).map_or(-1, |n| n as i32),
+        loadout_instances: if items.is_empty() { Vec::new() } else { vec![pb::LoadoutInstance { instance_name, items }] },
         loadout_entry: None,
     })))
 }
@@ -2341,8 +2361,9 @@ fn profile_periods(unix: u64) -> (String, String) {
     (format!("daily_{}", date(days)), format!("weekly_{}", date(monday)))
 }
 
-/// How long after the last loadout change to save it.
-const LOADOUT_SAVE_DELAY: Duration = Duration::from_millis(1500);
+/// How long after a loadout change to save it: just enough to put the equips
+/// of one quick run in one save.
+const LOADOUT_SAVE_DELAY: Duration = Duration::from_millis(200);
 /// The same save again, this long after the last change. The client also
 /// reports each equip to nakama in its remote logs, sent in batches about
 /// every 15 s, and nakama (EchoTools main, 2026-11-28) applies them over our
@@ -3393,18 +3414,19 @@ impl Session {
                 let victim = (d.len() >= 2).then(|| usize::from(u16_at(d, 0)));
                 self.relay_reliable_about(from, ty, d, false, victim);
             }
-            ITEM_EQUIPPED if reliable && d.len() == 32 => {
-                let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().expect("8"));
-                if let Some(l) = self.peers.get_mut(&from).and_then(|p| p.loadout.as_mut()) {
-                    msg::equip_in_loadout(l, q(16), q(24));
-                }
-            }
+            ITEM_EQUIPPED if reliable && d.len() == 32 => self.on_item_equipped(from, d),
             SAVE_LOADOUT_REQUEST if reliable => {
-                // Everyone else re-dresses this player; the backend gets it shortly.
-                let body = self.peers.get_mut(&from).and_then(|p| {
-                    p.loadout_edited(Instant::now());
-                    p.loadout.clone()
-                });
+                // Everyone else re-dresses this player; the save itself is
+                // already on its way from the equip.
+                let Some(p) = self.peers.get_mut(&from) else { return };
+                let (body, slot, generation, saving) = (p.loadout.clone(), p.slot, p.generation, p.loadout_save_at.is_some());
+                if let Some(slot) = slot.filter(|_| !saving) {
+                    // No change seen just now: ask their game what it wears
+                    // (`on_loadout` saves what differs).
+                    let mut req = (slot as u16).to_le_bytes().to_vec();
+                    req.extend_from_slice(&generation.unwrap_or(0).to_le_bytes());
+                    self.reliable_to(from, LOADOUT_REQUEST, &req);
+                }
                 if let Some(b) = body {
                     self.relay_reliable(from, LOADOUT_RESPONSE, &b, false);
                 }
@@ -3413,6 +3435,7 @@ impl Session {
                 if let (Some(p), Some(n)) = (self.peers.get_mut(&from), d.get(8..12)) {
                     let n = u32::from_le_bytes(n.try_into().expect("4 bytes"));
                     if p.jersey.is_some_and(|old| old != n) {
+                        p.jersey_edited = true;
                         p.loadout_edited(Instant::now());
                     }
                     p.jersey = Some(n);
@@ -4116,8 +4139,14 @@ impl Session {
                 debug!(%from, len = d.len(), "loadout of a non-PC length");
             }
             // A change after the first one is the player editing their cosmetics.
-            if p.loadout.as_deref().is_some_and(|old| old != d) {
-                p.loadout_edited(Instant::now());
+            let now = Instant::now();
+            if let (Some(old), Some(new)) = (p.loadout.as_deref().and_then(msg::parse_loadout), msg::parse_loadout(d)) {
+                for i in new.items.iter().filter(|i| !old.items.contains(i)) {
+                    p.equipped(i.slot_type, i.equipped_item, now);
+                }
+            } else if p.loadout.is_none() && p.loadout_changed {
+                // Equips came before it: saved, but not confirmed yet.
+                p.loadout_edited(now);
             }
             p.loadout = Some(d.to_vec());
         }
@@ -4130,6 +4159,24 @@ impl Session {
             // Everyone else gets the change too.
             self.relay_reliable(from, LOADOUT_RESPONSE, d, false);
         }
+    }
+
+    /// The player switched a cosmetic. That alone is the change: not every
+    /// client sends a save request after it. Native passes it on to everyone
+    /// else as it comes.
+    fn on_item_equipped(&mut self, from: SocketAddr, d: &[u8]) {
+        let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().expect("8"));
+        let (slot_type, item) = (q(16), q(24));
+        let Some(p) = self.peers.get_mut(&from) else { return };
+        if p.slot != Some(usize::from(u16_at(d, 0))) || slot_type == 0 || item == 0 {
+            debug!(%from, body = %hex_str(d), "equip for another player or of nothing: dropped");
+            return;
+        }
+        if let Some(l) = p.loadout.as_mut() {
+            msg::equip_in_loadout(l, slot_type, item);
+        }
+        p.equipped(slot_type, item, Instant::now());
+        self.relay_reliable(from, ITEM_EQUIPPED, d, false);
     }
 
     /// A client's own lobby data (native): stored, and given to everyone,
@@ -5515,6 +5562,14 @@ impl Session {
             if p.loadout_save_at.is_some_and(|t| t <= now) {
                 p.loadout_save_at = None;
                 out.extend(loadout_save(&lobby, p, "changed"));
+                // Their game takes the change into its own profile only on
+                // this. Without it the next match starts from the cosmetics
+                // they signed in with.
+                if !p.loadout_edits.is_empty()
+                    && let Some(l) = p.loadout.as_deref().filter(|l| msg::parse_loadout(l).is_some())
+                {
+                    p.t.queue_reliable(msg::SAVE_LOADOUT_SUCCESS, l);
+                }
             } else if p.next_resave_at().is_some_and(|t| t <= now) {
                 p.loadout_resaves_left -= 1;
                 out.extend(loadout_save(&lobby, p, "re-save after the client's equip logs"));
@@ -8892,6 +8947,159 @@ mod server_mute_tests {
         }
     }
 
+    /// `SR15NetItemEquippedNotification` from the player in `slot`.
+    fn equip(slot: u16, slot_type: u64, item: u64) -> Vec<u8> {
+        let mut d = u64::from(slot).to_le_bytes().to_vec();
+        for v in [0x2fc2_8196_587d_528e, slot_type, item] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        d
+    }
+
+    /// A reliable message from a player.
+    fn hear(s: &mut Session, from: SocketAddr, ty: u64, d: &[u8]) {
+        s.on_message(from, DecodedMessage { size_bytes: d.len() as u32, type_: ty, mailbox: 0, data: d.to_vec() }, true);
+    }
+
+    /// The loadout saves due now: each one's (slot, item) pairs and number.
+    fn due_saves(s: &mut Session) -> Vec<(Vec<(u64, u64)>, i32)> {
+        for p in s.peers.values_mut() {
+            p.loadout_save_at = p.loadout_save_at.map(|t| t - LOADOUT_SAVE_DELAY);
+        }
+        s.save_loadouts();
+        saves_out(s)
+    }
+
+    fn saves_out(s: &mut Session) -> Vec<(Vec<(u64, u64)>, i32)> {
+        let mut out = Vec::new();
+        for e in std::mem::take(&mut s.fleet_out) {
+            if let Some(Em::GameServerSaveLoadout(m)) = e.message {
+                let items = m.loadout_instances.iter().flat_map(|i| &i.items).map(|i| (i.slot_type, i.equipped_item)).collect();
+                out.push((items, m.jersey_number));
+            }
+        }
+        out
+    }
+
+    fn sent_to(s: &Session, who: SocketAddr, ty: u64) -> Vec<Vec<u8>> {
+        s.peers[&who].t.queued_reliable.iter().filter(|(t, _)| *t == ty).map(|(_, d)| d.to_vec()).collect()
+    }
+
+    /// An equip counts with no save request after it (native recording
+    /// netrec-info-20261118: 10 equips, no request): it is stored within a
+    /// moment, and everyone else sees it as it happens.
+    #[test]
+    fn an_equip_alone_is_saved_and_shown_to_the_others() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        s.on_loadout(a[0], &loadout_of(20, 50));
+        let e = equip(0, 1003, 999);
+        hear(&mut s, a[0], ITEM_EQUIPPED, &e);
+        assert_eq!(sent_to(&s, a[1], ITEM_EQUIPPED), [e], "the other player sees it");
+        assert!(sent_to(&s, a[0], ITEM_EQUIPPED).is_empty(), "not back to its sender");
+        let at = s.peers[&a[0]].loadout_save_at.expect("a save is due");
+        assert!(at <= Instant::now() + Duration::from_millis(300), "at once");
+        assert_eq!(due_saves(&mut s), [(vec![(1003, 999)], -1)]);
+        // Someone who joins later is told the new item.
+        hear(&mut s, a[1], LOADOUT_REQUEST, &[0; 4]);
+        let last = sent_to(&s, a[1], LOADOUT_RESPONSE).pop().unwrap();
+        assert!(msg::parse_loadout(&last).unwrap().items.iter().any(|i| (i.slot_type, i.equipped_item) == (1003, 999)));
+    }
+
+    /// A steady run of equips is stored as it goes, not only once it stops.
+    #[test]
+    fn a_run_of_equips_does_not_put_off_the_save() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE)]);
+        s.on_loadout(a[0], &loadout_of(20, 50));
+        hear(&mut s, a[0], ITEM_EQUIPPED, &equip(0, 1003, 900));
+        let first = s.peers[&a[0]].loadout_save_at;
+        hear(&mut s, a[0], ITEM_EQUIPPED, &equip(0, 1003, 901));
+        hear(&mut s, a[0], ITEM_EQUIPPED, &equip(0, 1004, 902));
+        assert_eq!(s.peers[&a[0]].loadout_save_at, first);
+        assert_eq!(due_saves(&mut s), [(vec![(1003, 901), (1004, 902)], -1)], "the latest item of each slot");
+    }
+
+    /// The player's game takes a change into its own profile, which its next
+    /// match starts from, only on SaveLoadoutSuccess: without one it goes
+    /// back to the cosmetics it signed in with.
+    #[test]
+    fn a_saved_change_is_confirmed_to_the_players_game() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        s.on_loadout(a[0], &loadout_of(20, 50));
+        hear(&mut s, a[0], ITEM_EQUIPPED, &equip(0, 1003, 999));
+        hear(&mut s, a[0], SAVE_LOADOUT_REQUEST, &[0; 4]);
+        assert_eq!(due_saves(&mut s).len(), 1);
+        let mut want = loadout_of(20, 50);
+        msg::equip_in_loadout(&mut want, 1003, 999);
+        assert_eq!(sent_to(&s, a[0], msg::SAVE_LOADOUT_SUCCESS), [want], "the whole loadout, as its game wrote it");
+        assert!(sent_to(&s, a[1], msg::SAVE_LOADOUT_SUCCESS).is_empty());
+    }
+
+    /// A game that comes in with an old loadout only stores what its player
+    /// changes: its other, older items must not replace newer stored ones.
+    #[test]
+    fn a_save_holds_only_what_the_player_changed() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        s.on_loadout(a[0], &loadout_of(20, 50));
+        let number = |n: u32| [&0u64.to_le_bytes()[..], &n.to_le_bytes()[..]].concat();
+        hear(&mut s, a[0], LOADOUT_NUMBER, &number(7));
+        assert!(due_saves(&mut s).is_empty(), "nothing changed yet");
+        hear(&mut s, a[0], LOADOUT_NUMBER, &number(8));
+        assert_eq!(due_saves(&mut s), [(vec![], 8)], "a new number stores no items");
+        let mut edited = loadout_of(20, 50);
+        msg::equip_in_loadout(&mut edited, 1005, 777);
+        s.on_loadout(a[0], &edited);
+        assert_eq!(due_saves(&mut s), [(vec![(1005, 777)], 8)], "a changed response stores what differs");
+        s.drop_peer(a[0], None);
+        assert_eq!(saves_out(&mut s), [(vec![(1005, 777)], 8)], "and so does leaving");
+        s.drop_peer(a[1], None);
+        assert!(saves_out(&mut s).is_empty(), "nothing for a player who changed nothing");
+    }
+
+    /// An equip before the game's first loadout is kept and stored, and
+    /// confirmed once the loadout is there.
+    #[test]
+    fn an_equip_before_the_first_loadout_is_kept() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE)]);
+        hear(&mut s, a[0], ITEM_EQUIPPED, &equip(0, 1003, 999));
+        assert_eq!(due_saves(&mut s), [(vec![(1003, 999)], -1)]);
+        assert!(sent_to(&s, a[0], msg::SAVE_LOADOUT_SUCCESS).is_empty(), "nothing to confirm it with yet");
+        let mut l = loadout_of(20, 50);
+        msg::equip_in_loadout(&mut l, 1003, 999);
+        s.on_loadout(a[0], &l);
+        assert_eq!(due_saves(&mut s).len(), 1);
+        assert_eq!(sent_to(&s, a[0], msg::SAVE_LOADOUT_SUCCESS), [l]);
+    }
+
+    /// A save request with no equip before it: the game is asked what it
+    /// wears, and what differs is stored.
+    #[test]
+    fn a_save_request_without_an_equip_asks_for_the_loadout() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE)]);
+        s.on_loadout(a[0], &loadout_of(20, 50));
+        hear(&mut s, a[0], SAVE_LOADOUT_REQUEST, &[0; 4]);
+        assert_eq!(sent_to(&s, a[0], LOADOUT_REQUEST), [vec![0; 4]]);
+        let mut l = loadout_of(20, 50);
+        msg::equip_in_loadout(&mut l, 1019, 5);
+        s.on_loadout(a[0], &l);
+        assert_eq!(due_saves(&mut s), [(vec![(1019, 5)], -1)]);
+        // The same for the next change, and none while an equip is being saved.
+        hear(&mut s, a[0], SAVE_LOADOUT_REQUEST, &[0; 4]);
+        assert_eq!(sent_to(&s, a[0], LOADOUT_REQUEST).len(), 2);
+        hear(&mut s, a[0], ITEM_EQUIPPED, &equip(0, 1003, 999));
+        hear(&mut s, a[0], SAVE_LOADOUT_REQUEST, &[0; 4]);
+        assert_eq!(sent_to(&s, a[0], LOADOUT_REQUEST).len(), 2);
+    }
+
+    /// Nobody changes another player's cosmetics by naming their slot.
+    #[test]
+    fn an_equip_naming_someone_else_is_dropped() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        s.on_loadout(a[0], &loadout_of(20, 50));
+        hear(&mut s, a[0], ITEM_EQUIPPED, &equip(1, 1003, 999));
+        assert!(sent_to(&s, a[1], ITEM_EQUIPPED).is_empty());
+        assert!(due_saves(&mut s).is_empty());
+    }
+
     /// An edited loadout is saved shortly after, again 20 s and 40 s after
     /// the last edit (over the client's own equip logs), then no more; a new
     /// edit starts that over. The event drive wakes for each re-save.
@@ -8917,7 +9125,7 @@ mod server_mute_tests {
         let due = s.peers[&a[0]].next_resave_at().expect("a re-save is due");
         assert!(due > now + Duration::from_secs(17) && due <= now + Duration::from_secs(20));
         assert!(s.next_deadline(now).is_some_and(|d| d <= due), "the event drive wakes for it");
-        back(&mut s, Duration::from_secs(19));
+        back(&mut s, Duration::from_secs(20));
         assert_eq!(saves(&mut s), 1, "20 s");
         assert_eq!(saves(&mut s), 0);
         back(&mut s, Duration::from_secs(20));

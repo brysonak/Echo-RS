@@ -518,6 +518,17 @@ impl Hub {
                         .filter(|l| l.server == server)
                         .and_then(|l| l.players.iter().find(|(_, p)| p.entrant_id == eid).map(|(x, _)| *x))
                 };
+                // Our own game servers send slot and item symbols; only the
+                // slots the player changed.
+                if let Some(x) = who {
+                    let slots: Vec<_> = m
+                        .loadout_instances
+                        .iter()
+                        .flat_map(|i| &i.items)
+                        .filter_map(|i| Some((crate::upstream::cosmetic_name(i.slot_type)?, i.equipped_item)))
+                        .collect();
+                    self.store.save_loadout(x, &slots, u32::try_from(m.jersey_number).ok());
+                }
                 if let (Some(x), Some(entry)) = (who, m.loadout_entry) {
                     if let Some(l) = entry.loadout {
                         let slots = [
@@ -542,7 +553,7 @@ impl Hub {
                             ("tint_body", l.tint_body),
                             ("title", l.title),
                         ];
-                        self.store.save_loadout(x, &slots);
+                        self.store.save_loadout(x, &slots, None);
                     }
                 }
             }
@@ -851,5 +862,70 @@ mod team_cap_tests {
             assert_eq!(team_cap(ModeKind::Social, TEAM_SOCIAL, eight), 12);
             assert_eq!(team_cap(ModeKind::Arena, TEAM_SPECTATOR, eight), 6);
         }
+    }
+}
+
+#[cfg(test)]
+mod loadout_tests {
+    use super::*;
+
+    /// The save our game servers send (symbols of the changed slots) ends up
+    /// in the player's stored profile, by name; slots it does not name keep
+    /// their items. Only the player's own game server may send it.
+    #[test]
+    fn a_game_servers_loadout_save_is_stored() {
+        let dir = std::env::temp_dir().join(format!("ers-loadout-test-{}-{}", std::process::id(), rand::random::<u32>()));
+        let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+        let _g = rt.enter();
+        let store = Store::open(&dir, true, false).expect("open");
+        let x = XpId { platform: 4, account: 77 };
+        store.login(x, "a", None).expect("login");
+        let hub = Hub::new(store.clone(), Advertise { lan_ip: Ipv4Addr::LOCALHOST, public_ip: Ipv4Addr::LOCALHOST }, Default::default());
+        let (lobby, entrant) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        hub.state.lock().lobbies.insert(
+            lobby,
+            Lobby {
+                id: lobby,
+                server: 5,
+                mode: hub.modes.arena,
+                level: hub.modes.level_arena,
+                kind: ModeKind::Arena,
+                private: false,
+                group_id: Uuid::nil(),
+                players: HashMap::from([(x, Player { entrant_id: entrant, team: 0, connected: true })]),
+                empty_since: None,
+                created: Instant::now(),
+                locked: false,
+            },
+        );
+        let save = |server: u64, items: &[(&str, &str)], number: i32| {
+            let items = items.iter().map(|(s, i)| pb::LoadoutItem { slot_type: symbol(s), equipped_item: symbol(i) }).collect();
+            hub.on_server_message(
+                server,
+                env_msg(Em::GameServerSaveLoadout(pb::GameServerSaveLoadoutMessage {
+                    lobby_session_id: lobby.to_string(),
+                    entrant_id: entrant.to_string(),
+                    loadout_slot: 0,
+                    jersey_number: number,
+                    loadout_instances: vec![pb::LoadoutInstance { instance_name: symbol("unified"), items }],
+                    loadout_entry: None,
+                })),
+            );
+        };
+        let stored = || {
+            let p: serde_json::Value = serde_json::from_slice(&store.profiles_json(x, &serde_json::Value::Null).expect("profile")).unwrap();
+            let l = &p["server"]["loadout"];
+            let s = &l["instances"]["unified"]["slots"];
+            (s["tint"].as_str().map(str::to_owned), s["emote"].as_str().map(str::to_owned), l["number"].as_i64())
+        };
+        let before = stored();
+        save(5, &[("tint", "tint_blue_a_default")], -1);
+        let one = stored();
+        assert_eq!(one, (Some("tint_blue_a_default".into()), before.1, before.2), "the tint, and nothing else");
+        save(5, &[("emote", "emote_blink_smiley_a")], 42);
+        assert_eq!(stored(), (Some("tint_blue_a_default".into()), Some("emote_blink_smiley_a".into()), Some(42)));
+        save(6, &[("tint", "tint_neutral_a_default")], -1);
+        assert_eq!(stored().0.as_deref(), Some("tint_blue_a_default"), "another server's save is refused");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

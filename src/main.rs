@@ -298,6 +298,18 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     probe_group: usize,
 
+    /// Probe UDP: client 0 puts these cosmetics on after joining (e.g.
+    /// `tint=tint_blue_a_default,emote=emote_clock_a`) and the report says
+    /// what its profile held at login, what the server answered and what the
+    /// other clients were told. Empty: only report the profile's loadout.
+    #[arg(long, value_delimiter = ',')]
+    probe_equip: Option<Vec<String>>,
+
+    /// Probe: the first client's account number (the others count up from
+    /// it), to come back as the same players. Random when unset.
+    #[arg(long)]
+    probe_account: Option<u64>,
+
     /// God voice: a TCP port on 127.0.0.1 where the VM control app (through
     /// its SSH tunnel) sends the host's voice or music, played to every
     /// player of every running session. Off when unset.
@@ -626,6 +638,8 @@ async fn main() -> Result<()> {
             udp: args.probe_udp,
             play: args.probe_play,
             group: args.probe_group,
+            equip: args.probe_equip.clone(),
+            account: args.probe_account,
             net: probe::NetSim {
                 loss_pct: args.probe_loss_pct.clamp(0.0, 100.0),
                 delay: Duration::from_millis(args.probe_delay_ms),

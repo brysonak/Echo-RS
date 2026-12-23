@@ -447,19 +447,24 @@ impl Store {
         self.save(&out);
     }
 
-    /// A loadout reported by a game server: slot name → item symbol.
-    pub fn save_loadout(&self, xpid: XpId, slots: &[(&str, u64)]) {
+    /// A loadout reported by a game server: slot name → item symbol, and the
+    /// jersey number if it changed. What it does not name stays as it is.
+    pub fn save_loadout(&self, xpid: XpId, slots: &[(&str, u64)], number: Option<u32>) {
         let mut accounts = self.accounts.lock();
         let Some(a) = accounts.get_mut(&xpid) else { return };
         let target = object_at(&mut a.server_profile, &["loadout", "instances", "unified", "slots"]);
         let mut changed = false;
         for (slot, hash) in slots {
-            if let Some(name) = self.cosmetic_names.get(hash) {
+            if let Some(name) = self.cosmetic_names.get(hash).copied().or_else(|| crate::upstream::cosmetic_name(*hash)) {
                 target.insert((*slot).to_owned(), json!(name));
                 changed = true;
             } else if *hash != 0 {
                 debug!(slot, hash = format_args!("{hash:#018x}"), "unknown cosmetic symbol in loadout");
             }
+        }
+        if let Some(n) = number {
+            object_at(&mut a.server_profile, &["loadout"]).insert("number".into(), json!(n));
+            changed = true;
         }
         if changed {
             let out = a.clone();
@@ -539,7 +544,7 @@ mod tests {
         s.accounts.lock().get_mut(&X).expect("acct").server_profile = json!({"stats": [1], "loadout": 3});
         s.apply_stats(X, &json!({"stats": {"g": {"n": {"op": "add", "val": 2}}}}));
         let first = s.cosmetic_names.iter().next().map(|(h, _)| *h).expect("a cosmetic");
-        s.save_loadout(X, &[("banner", first)]);
+        s.save_loadout(X, &[("banner", first)], None);
         let a = s.accounts.lock().get(&X).cloned().expect("acct");
         assert_eq!(a.server_profile["stats"]["g"]["n"]["val"], json!(2));
         assert!(a.server_profile["loadout"]["instances"]["unified"]["slots"]["banner"].is_string());

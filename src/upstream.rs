@@ -83,6 +83,11 @@ static COSMETIC_NAMES: LazyLock<HashMap<u64, &'static str>> = LazyLock::new(|| {
         .collect()
 });
 
+/// The name of a cosmetic or loadout slot, by symbol.
+pub fn cosmetic_name(symbol: u64) -> Option<&'static str> {
+    COSMETIC_NAMES.get(&symbol).copied()
+}
+
 #[derive(Clone, Debug)]
 pub enum Backend {
     /// This process's own services (instances register on `/fleet`).

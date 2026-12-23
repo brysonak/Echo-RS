@@ -3,6 +3,25 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.8.3 (2026-12-23)
+
+### Fixed
+- Cosmetics were not kept between matches. The server never told the player's
+  game that their change was saved, so the game went back to the cosmetics it
+  signed in with at the next match. It now confirms every change to the game.
+- A cosmetic switch counts by itself. Some games do not ask for a save after
+  it, and then nothing was stored and nobody else saw it.
+- A save only holds what the player changed. It held the whole loadout, so a
+  game that came in with an old one put its old items over newer stored ones.
+- A cosmetic is stored 0.2 s after the switch (was 1.5 s), also while the
+  player keeps switching.
+- The built-in backend never stored cosmetics at all.
+
+### Added
+- The headless client can put cosmetics on and show who sees them
+  (`--probe-equip slot=item,...`) and come back as the same player
+  (`--probe-account`).
+
 ## 0.8.2 (2026-12-22)
 
 ### Fixed

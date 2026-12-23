@@ -85,8 +85,15 @@ pub const ENTRANT_MM_STATUS_VALUE: [u8; 8] = [0xc4, 0xbe, 0xda, 0xed, 0x35, 0xd9
 pub const UPDATE_PINGS: u64 = h("SNSLobbyUpdatePings");
 /// Client -> server on each cosmetic equip: `[slot u64][instance][slot type][item]`.
 pub const ITEM_EQUIPPED: u64 = h("SR15NetItemEquippedNotification");
-/// Client -> server after an equip (4 bytes); native sends nothing back.
+/// Client -> server after an equip (4 bytes). Not every client sends it: one
+/// native recording has equips with none after them.
 pub const SAVE_LOADOUT_REQUEST: u64 = h("SR15NetSaveLoadoutRequest");
+/// Server -> client, laid out as [`LOADOUT_RESPONSE`]: the player's loadout is
+/// saved. Their game then takes it into its own copy of their profile, which
+/// its next match starts from (0x1401a7b30).
+pub const SAVE_LOADOUT_SUCCESS: u64 = h("SR15NetSaveLoadoutSuccess");
+/// The one loadout instance the game has.
+pub const LOADOUT_UNIFIED: u64 = 0x2fc2_8196_587d_528e;
 pub const REFRESH_PROFILE: u64 = h("SNSRefreshProfileFromServer");
 
 pub const SERVER_INFO: u64 = h("SR15NetServerInfo");
@@ -892,6 +899,7 @@ mod loadout_tests {
         // Symbols seen in a native lobby recording.
         assert_eq!(ITEM_EQUIPPED, 0xed0f_ba84_9bad_c7bf);
         assert_eq!(SAVE_LOADOUT_REQUEST, 0xa374_9626_d6d2_0ef7);
+        assert_eq!(SAVE_LOADOUT_SUCCESS, 0xdb64_d31f_58e1_9f74);
     }
 
     #[test]

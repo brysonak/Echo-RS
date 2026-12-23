@@ -45,6 +45,40 @@ pub struct ProbeArgs {
     pub group: usize,
     /// The simulated network the UDP clients play over.
     pub net: NetSim,
+    /// Cosmetics client 0 puts on (`slot=item`); set but empty: only look.
+    pub equip: Option<Vec<String>>,
+    /// The first client's account number.
+    pub account: Option<u64>,
+}
+
+/// The cosmetics part of a probe client: what its game would show and send.
+#[derive(Clone, Default)]
+struct Wardrobe {
+    /// The (slot, item) names of its profile at login.
+    profile: Vec<(String, String)>,
+    /// What it puts on here.
+    equip: Vec<(String, String)>,
+    /// What to report when done: only those slots.
+    on: bool,
+}
+
+impl Wardrobe {
+    /// `SR15NetCurrentLoadoutResponse`, as the game builds it from its profile.
+    fn loadout(&self, slot: u16) -> Vec<u8> {
+        let hex = include_str!("engine/data/probe_loadout.hex").trim().as_bytes(); // the stock one
+        let mut d: Vec<u8> = hex.chunks_exact(2).map(|h| u8::from_str_radix(std::str::from_utf8(h).expect("hex"), 16).expect("hex")).collect();
+        d[0..8].copy_from_slice(&u64::from(slot).to_le_bytes());
+        for (s, i) in &self.profile {
+            crate::engine::msg::equip_in_loadout(&mut d, symbol(s), symbol(i));
+        }
+        d
+    }
+
+    /// The named items of a loadout message.
+    fn named(d: &[u8]) -> Vec<(String, String)> {
+        let name = |s: u64| crate::upstream::cosmetic_name(s).map_or_else(|| format!("{s:#018x}"), str::to_owned);
+        crate::engine::msg::parse_loadout(d).map_or_else(Vec::new, |l| l.items.iter().map(|i| (name(i.slot_type), name(i.equipped_item))).collect())
+    }
 }
 
 pub struct Joined {
@@ -54,10 +88,11 @@ pub struct Joined {
     pub success: SessionSuccess,
     pub entrants_reply: bool,
     sockets: Vec<Ws>,
+    wardrobe: Wardrobe,
 }
 
 pub async fn run(args: ProbeArgs) -> Result<()> {
-    let base_account = 9_000_000_000 + u64::from(rand::random::<u32>() % 1_000_000) * 1000;
+    let base_account = args.account.unwrap_or_else(|| 9_000_000_000 + u64::from(rand::random::<u32>() % 1_000_000) * 1000);
     let started = Instant::now();
     let tasks: Vec<_> = (0..args.clients)
         .map(|i| {
@@ -134,7 +169,8 @@ pub async fn run(args: ProbeArgs) -> Result<()> {
             .map(|j| {
                 let (client, s, hold, xpid, net) = (j.client, j.success.clone(), args.hold, j.xpid, args.net);
                 let play = args.play && args.mode == "arena";
-                tokio::spawn(async move { (client, udp_play(&s, xpid, client as u16, hold, net, play).await) })
+                let wardrobe = j.wardrobe.clone();
+                tokio::spawn(async move { (client, udp_play(&s, xpid, client as u16, hold, net, play, wardrobe).await) })
             })
             .collect();
         let mut all = UdpReport::default();
@@ -276,9 +312,20 @@ async fn client(args: &ProbeArgs, i: usize, xpid: XpId) -> Result<Joined> {
     let mut w = Writer::new();
     w.guid(session).xpid(xpid).json_nt(br#"{"defaultclientprofileid":"default","defaultserverprofileid":"default","unlocksetids":{"all":"rad15_live"},"statgroupids":{"arena":"rad15_live","combat":"rad15_live"}}"#);
     send(&mut login, w, sym::LOGGED_IN_PROFILE_REQUEST).await?;
-    let (s, _) = expect(&mut login, &[sym::LOGGED_IN_PROFILE_SUCCESS, sym::LOGGED_IN_PROFILE_FAILURE], 10, "profile").await?;
+    let (s, p) = expect(&mut login, &[sym::LOGGED_IN_PROFILE_SUCCESS, sym::LOGGED_IN_PROFILE_FAILURE], 10, "profile").await?;
     if s != sym::LOGGED_IN_PROFILE_SUCCESS {
         bail!("profile request failed");
+    }
+    let mut wardrobe = Wardrobe { on: args.equip.is_some(), ..Default::default() };
+    if let Some(equip) = &args.equip {
+        // [platform][account] then the profiles.
+        let v = p.get(16..).and_then(|b| sns::unzstd_json(&mut Reader::new(b)).ok()).unwrap_or_default();
+        let slots = v["server"]["loadout"]["instances"]["unified"]["slots"].as_object().cloned().unwrap_or_default();
+        wardrobe.profile = slots.iter().filter_map(|(s, i)| Some((s.clone(), i.as_str()?.to_owned()))).collect();
+        println!("client {i:>3} profile at login: {}", wardrobe.profile.iter().map(|(s, i)| format!("{s}={i}")).collect::<Vec<_>>().join(" "));
+        if i == 0 {
+            wardrobe.equip = equip.iter().filter_map(|e| e.split_once('=')).map(|(s, i)| (s.to_owned(), i.to_owned())).collect();
+        }
     }
 
     // Main menu config, EULA, channels (what the client fetches before the menu).
@@ -367,7 +414,7 @@ async fn client(args: &ProbeArgs, i: usize, xpid: XpId) -> Result<Joined> {
     send(&mut matching, w, sym::PLAYER_SESSIONS_REQUEST).await?;
     let entrants_reply = expect(&mut matching, &[sym::ENTRANTS_V3], 5, "entrants").await.is_ok();
 
-    Ok(Joined { client: i, xpid, elapsed, success, entrants_reply, sockets: vec![login, config, matching] })
+    Ok(Joined { client: i, xpid, elapsed, success, entrants_reply, sockets: vec![login, config, matching], wardrobe })
 }
 
 /// Simulated network for `--probe-udp`: packets lost each way, and a delay
@@ -513,7 +560,8 @@ fn net_send(sock: &std::sync::Arc<tokio::net::UdpSocket>, to: std::net::SocketAd
 /// body), then player state every client frame (72 Hz), acks for whatever
 /// the server sends, and a disconnect at the end. Each state carries when
 /// it was sent and by whom, so the others can tell how old it is.
-async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: NetSim, play: bool) -> Result<UdpReport> {
+#[allow(clippy::too_many_arguments)]
+async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: NetSim, play: bool, wardrobe: Wardrobe) -> Result<UdpReport> {
     use crate::engine::msg::{CONNECT, DISCONNECT, ENTRANT_STATE, EQUIPMENT, JOIN_ACCEPTED, JOIN_COMPLETE, JOIN_REQUEST, PLAYER_STATE, SAVE_LOADOUT_REQUEST};
     let (_, mut t) = crate::decap::transports(&s.to_proto());
     let sock = std::sync::Arc::new(tokio::net::UdpSocket::bind("0.0.0.0:0").await?);
@@ -533,6 +581,9 @@ async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: 
     let mut seq: u32 = 0;
     let mut last_from: std::collections::HashMap<u16, u64> = std::collections::HashMap::new();
     let mut bot = play.then(|| ArenaBot::new(s.team));
+    let mut handle = [0u8; 4]; // our slot and generation
+    let mut equips: std::collections::VecDeque<_> = wardrobe.equip.iter().cloned().collect();
+    let mut equipped_at = None;
     // ERS_PROBE_DUMP=<dir>: client 0 writes everything the server sends it
     // to <dir>/msgs.csv, in the columns --decode-netrec uses, so
     // tools/timeline.py reads our server's traffic as it reads native's.
@@ -571,6 +622,33 @@ async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: 
                             JOIN_ACCEPTED => b.on_accepted(&m.data),
                             crate::engine::msg::TOUCH_GRANTED => b.on_granted(&m.data),
                             crate::engine::msg::TOUCH_DECLINED => b.on_declined(),
+                            _ => {}
+                        }
+                    }
+                    if wardrobe.on {
+                        use crate::engine::msg::{ITEM_EQUIPPED, LOADOUT_REQUEST, LOADOUT_RESPONSE, SAVE_LOADOUT_SUCCESS};
+                        let of = m.data.first().copied().unwrap_or(0);
+                        let after = |t: Option<Instant>| t.map_or_else(String::new, |t| format!(", {} ms after the equip", t.elapsed().as_millis()));
+                        match m.type_ {
+                            JOIN_ACCEPTED if m.data.len() >= 17 => {
+                                handle = [m.data[1], m.data[2], m.data[9], m.data[10]];
+                            }
+                            LOADOUT_REQUEST if m.data.len() == 4 && m.data[..2] == handle[..2] => {
+                                t.queue_reliable(LOADOUT_RESPONSE, &wardrobe.loadout(u16::from(of)));
+                            }
+                            ITEM_EQUIPPED if m.data.len() == 32 => {
+                                let name = |o: usize| crate::upstream::cosmetic_name(u64::from_le_bytes(m.data[o..o + 8].try_into().expect("8"))).unwrap_or("?");
+                                println!("client {id:>3} sees slot {of} put on {}={}", name(16), name(24));
+                            }
+                            LOADOUT_RESPONSE | SAVE_LOADOUT_SUCCESS => {
+                                let what = if m.type_ == LOADOUT_RESPONSE { "is told the loadout" } else { "has its save confirmed: the loadout" };
+                                let l = Wardrobe::named(&m.data);
+                                println!(
+                                    "client {id:>3} {what} of slot {of}{}: {}",
+                                    after(equipped_at),
+                                    l.iter().filter(|(s, _)| matches!(s.as_str(), "tint" | "emote" | "banner" | "tag")).map(|(s, i)| format!("{s}={i}")).collect::<Vec<_>>().join(" ")
+                                );
+                            }
                             _ => {}
                         }
                     }
@@ -619,7 +697,20 @@ async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: 
                     t.queue_mailbox(PLAYER_STATE, u64::from(id) + 1, &state);
                     // A loadout save now and then: the server's save waits
                     // on a timer of its own (its event drive's deadline wake).
-                    if seq.is_multiple_of(144) {
+                    if wardrobe.on {
+                        // One cosmetic a second, 2 s in; no save request, as
+                        // some games send none.
+                        if seq >= 144 && seq.is_multiple_of(72) && let Some((s, i)) = equips.pop_front() {
+                            println!("client {id:>3} puts on {s}={i}");
+                            let mut d = u32::from_le_bytes(handle).to_le_bytes().to_vec();
+                            d.extend_from_slice(&[0; 4]);
+                            for v in [crate::engine::msg::LOADOUT_UNIFIED, symbol(&s), symbol(&i)] {
+                                d.extend_from_slice(&v.to_le_bytes());
+                            }
+                            t.queue_reliable(crate::engine::msg::ITEM_EQUIPPED, &d);
+                            equipped_at = Some(Instant::now());
+                        }
+                    } else if seq.is_multiple_of(144) {
                         t.queue_reliable(SAVE_LOADOUT_REQUEST, &[0; 8]);
                     }
                     if r.complete && let Some(b) = bot.as_mut() {
