@@ -3,7 +3,7 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
-## Unreleased
+## 0.8.4 (2026-12-24)
 
 ### Fixed
 - Private payload matches on Fission and Surge (Gauss): the doors go back for
@@ -19,6 +19,11 @@ launcher share one version number.
 - Lobby props no longer jam in walls and rattle there. One that jitters on
   the spot in its owner's game is taken back by the server and put to rest;
   one let go of inside a wall comes back out on the side it went in from.
+- The server keeps a match going when the backend (Atlas) goes down, instead
+  of ending it. An Atlas that can take running matches back gets the match
+  again when it returns; with any other, the match is played to its end first
+  and nobody new is sent to it. In a longer outage a player's own game may
+  still leave, as it does without its login connection.
 
 ## 0.8.3 (2026-12-23)
 
