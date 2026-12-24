@@ -111,6 +111,16 @@ const JUMP: f32 = 1.5;
 /// its script's own `transfer_to_server_start_time` and limit.
 const FURY_BACK: Duration = Duration::from_secs(1);
 
+/// An object nobody holds that stays within this (m) of one place for
+/// `RATTLE_TIME`, while most of its owner's states have it faster than
+/// `RATTLE_SPEED` (m/s), is jammed in something.
+const RATTLE_REACH: f64 = 0.15;
+const RATTLE_TIME: Duration = Duration::from_millis(1500);
+const RATTLE_SPEED: f64 = 0.5;
+/// Further than this (m) from where it last was, an object got there while no
+/// state of it came through, not through a wall.
+const LEAP: f64 = 1.5;
+
 /// Objects this little inside each other (m) are left alone.
 const TOUCHING: f32 = 0.002;
 /// A snowball let go of this long ago is the server's to bring back, even if
@@ -538,6 +548,21 @@ pub fn records(d: &[u8]) -> Vec<Record> {
         .collect()
 }
 
+/// Since when an object has stayed near a place, and how many of its owner's
+/// states since then there were, and fast ones.
+struct Rattle {
+    place: [f64; 3],
+    since: Instant,
+    states: u32,
+    fast: u32,
+}
+
+impl Rattle {
+    fn at(place: [f64; 3], since: Instant) -> Self {
+        Self { place, since, states: 0, fast: 0 }
+    }
+}
+
 struct Entry {
     record: Record,
     /// The client sending this object's state, if any.
@@ -569,12 +594,19 @@ struct Entry {
     /// A snowball that broke: hidden and out of the way until the cube sat
     /// makes a new one.
     broken: bool,
+    /// The last place its owner had it that it can have got to without going
+    /// through a wall: a hand can push it into one.
+    clear: [f64; 3],
+    rattle: Rattle,
+    /// It only rattles in a wall in its owner's game: to be taken back.
+    jammed: bool,
 }
 
 impl Entry {
     fn new(record: Record, owner: Option<SocketAddr>) -> Self {
         let heard = owner.map(|_| Instant::now());
-        Self { record, owner, heard, sim: None, home: record, touched: Instant::now(), loose: None, held: false, lay: None, stale: None, was: None, awake_until: None, fresh: 0, broken: false }
+        let place = position(&record);
+        Self { clear: place, rattle: Rattle::at(place, Instant::now()), jammed: false, record, owner, heard, sim: None, home: record, touched: Instant::now(), loose: None, held: false, lay: None, stale: None, was: None, awake_until: None, fresh: 0, broken: false }
     }
 
     /// Back where it started. Its touch generation stays: clients count
@@ -626,6 +658,68 @@ impl Entry {
         self.awake_until = (!moving).then(|| Instant::now() + HOME_AWAKE);
         self.touched = Instant::now();
         self.fresh = FRESH;
+    }
+
+    /// A new owner's from where it is now.
+    fn follow_from_here(&mut self, now: Instant) {
+        self.clear = position(&self.record);
+        self.rattle = Rattle::at(self.clear, now);
+        self.jammed = false;
+    }
+
+    /// A state its owner sent: where it can really be, and whether it is
+    /// jammed (jittering on the spot at speed, in nobody's hand).
+    fn follow(&mut self, walls: Option<&Walls>, now: Instant) {
+        let at = position(&self.record);
+        let off = |a: [f64; 3]| (0..3).map(|k| (at[k] - a[k]).powi(2)).sum::<f64>().sqrt();
+        if !self.through(walls) || off(self.clear) > LEAP {
+            self.clear = at;
+        }
+        if bit(&self.record, HELD) || bit(&self.record, ASLEEP) || off(self.rattle.place) > RATTLE_REACH {
+            self.rattle = Rattle::at(at, now);
+            self.jammed = false;
+            return;
+        }
+        let r = &mut self.rattle;
+        r.states += 1;
+        r.fast += u32::from(velocity(&self.record).iter().map(|x| x * x).sum::<f64>().sqrt() > RATTLE_SPEED);
+        self.jammed = r.states >= 10 && r.fast * 2 > r.states && now.saturating_duration_since(r.since) >= RATTLE_TIME;
+    }
+
+    /// Its owner pushed it through a wall.
+    fn through(&self, walls: Option<&Walls>) -> bool {
+        walls.is_some_and(|w| w.blocked(self.clear.map(|x| x as f32), position(&self.record).map(|x| x as f32), 0.0))
+    }
+
+    /// Just released: out of the wall it was let go of in, on the side it
+    /// went in from, and at rest there; one that was jammed too. Left as it
+    /// was, every game pushed it out of the wall and each of the server's
+    /// states put it back in, loudly.
+    fn free(&mut self, walls: Option<&Walls>, shape: &Shape, now: Instant) {
+        let through = self.through(walls);
+        if through {
+            set_position(&mut self.record, self.clear);
+            let put = field(&self.record, PUT_BIT, 4);
+            set_field(&mut self.record, PUT_BIT, 4, (put + 1) % GENERATIONS);
+        }
+        if through || std::mem::take(&mut self.jammed) {
+            self.sim = None;
+            set_velocity(&mut self.record, [0.0; 3]);
+            set_spin(&mut self.record, [0.0; 3]);
+            self.awake_until = Some(now + HOME_AWAKE);
+        }
+        if self.sim.is_some() {
+            return;
+        }
+        let mut b = self.body();
+        for _ in 0..8 {
+            if b.depth(walls, shape) <= TOUCHING {
+                break;
+            }
+            b.fly(walls, shape, 1e-3);
+            (b.v, b.w) = ([0.0; 3], [0.0; 3]);
+        }
+        set_position(&mut self.record, b.p.map(f64::from));
     }
 
     /// It broke: still, where it is, until it is put home.
@@ -694,6 +788,11 @@ impl Entry {
             self.fresh = FRESH;
         }
     }
+}
+
+/// The Fury and the christmas cube sat: they have their own way back.
+fn flown(christmas: bool, fury: u8, set: u32, entry: u8) -> bool {
+    set == FURY_SET && (entry == fury || christmas && entry == super::xmas::SAT)
 }
 
 struct Set {
@@ -860,11 +959,15 @@ impl Props {
 
     /// Take back every object `which` says.
     fn release(&mut self, which: impl Fn(u32, &Entry) -> bool) {
+        let (walls, christmas, fury) = (self.walls(), self.xmas.is_some(), self.fury);
         for s in &mut self.sets {
             for e in s.entries.iter_mut().filter(|e| e.owner.is_some()) {
                 if which(s.id, e) {
                     e.release();
                     let n = entry_of(&e.record);
+                    if !flown(christmas, fury, s.id, n) {
+                        e.free(walls, body::shape(christmas, s.id, n), Instant::now());
+                    }
                     tracing::debug!(set = format_args!("{:08x}", s.id), entry = n, at = ?position(&e.record), velocity = ?velocity(&e.record), "lobby object: the server's again");
                     self.back.push((s.id, u32::from(n), generation_of(&e.record)));
                 }
@@ -1313,6 +1416,7 @@ impl Props {
         if let Some(e) = self.any_mut(set, entry) {
             if e.owner != Some(to) {
                 (e.owner, e.loose, e.held) = (Some(to), None, false);
+                e.follow_from_here(Instant::now());
             }
             e.heard = Some(Instant::now());
             (e.sim, e.stale, e.awake_until) = (None, None, None);
@@ -1341,8 +1445,13 @@ impl Props {
     /// `from` gave an object up (a granted release): the server's from here
     /// on, under `generation`.
     pub fn on_release(&mut self, from: SocketAddr, set: u32, entry: u32, generation: u8) {
+        let (walls, christmas, fury) = (self.walls(), self.xmas.is_some(), self.fury);
         if let Some(e) = self.any_mut(set, entry).filter(|e| e.owner == Some(from)) {
             e.release_as(u32::from(generation));
+            let n = entry_of(&e.record);
+            if !flown(christmas, fury, set, n) {
+                e.free(walls, body::shape(christmas, set, n), Instant::now());
+            }
         }
     }
 
@@ -1556,6 +1665,7 @@ impl Props {
             return;
         }
         let now = Some(Instant::now());
+        let walls = self.walls();
         for record in records(d) {
             let entry = entry_of(&record);
             if id == QC_SET && entry == QC_ENTRY {
@@ -1569,7 +1679,11 @@ impl Props {
                     e.loose = if bit(&record, HELD) { None } else { e.loose.filter(|_| e.owner == Some(from)).or(now) };
                     e.held = bit(&record, HELD) || e.held && e.owner == Some(from);
                     e.stale = None;
+                    if e.owner != Some(from) {
+                        e.follow_from_here(Instant::now());
+                    }
                     e.record = record;
+                    e.follow(walls, Instant::now());
                     e.owner = Some(from);
                     e.heard = now;
                     e.sim = None;
@@ -1661,10 +1775,12 @@ impl Props {
         self.release(|_, e| e.owner == Some(who));
     }
 
-    /// Objects their owners stopped sending: the server sends them from
-    /// here on, asleep where they were last reported.
+    /// Objects their owners stopped sending, or that only rattle in a wall in
+    /// their owner's game: the server sends them from here on, asleep where
+    /// they were last reported (or out of the wall).
     pub fn expire(&mut self, now: Instant) {
-        self.release(|_, e| e.heard.is_none_or(|t| now.saturating_duration_since(t) > SILENCE));
+        let (christmas, fury) = (self.xmas.is_some(), self.fury);
+        self.release(|set, e| e.jammed && !flown(christmas, fury, set, entry_of(&e.record)) || e.heard.is_none_or(|t| now.saturating_duration_since(t) > SILENCE));
     }
 
     /// The objects no client owns, one message a set at most: `(mailbox key,
@@ -2323,6 +2439,63 @@ mod tests {
         set_field(&mut r, 0, ASLEEP, 5);
         p.observe(addr(), &message(&r));
         assert_eq!(at(&p, FURY_SET, 0).owner, Some(addr()));
+    }
+
+    /// Fast on the spot in its owner's game: the server takes it back, at
+    /// rest. One that flies, or is held, stays its owner's.
+    #[test]
+    fn a_jammed_object_is_taken_back_at_rest() {
+        let run = |held: bool, drift: f64| {
+            let mut p = Props::new();
+            let mut r = at(&p, FURY_SET, 0).record;
+            let home = position(&r);
+            set_bit(&mut r, ASLEEP, false);
+            set_bit(&mut r, HELD, held);
+            p.observe(addr(), &message(&r));
+            let walls = p.walls();
+            let t0 = Instant::now();
+            let e = p.any_mut(FURY_SET, 0).unwrap();
+            for i in 0..60u32 {
+                let s = if i % 2 == 0 { 1.0 } else { -1.0 };
+                set_position(&mut e.record, [home[0] + 0.02 * s, home[1] + 0.05 + drift * f64::from(i), home[2]]);
+                set_velocity(&mut e.record, [2.0 * s, 0.0, 0.0]);
+                e.follow(walls, t0 + Duration::from_millis(33) * i);
+            }
+            p.expire(Instant::now());
+            let e = at(&p, FURY_SET, 0);
+            (e.owner.is_some(), velocity(&e.record), e.sim.is_some(), e.jammed)
+        };
+        assert!(run(true, 0.0).0, "in a hand");
+        assert!(run(false, 0.05).0, "moving on");
+        assert_eq!(run(false, 0.0), (false, [0.0; 3], false, false));
+    }
+
+    /// Pushed through a wall by a hand and let go: back on the side it came
+    /// from, at rest and clear of the wall; the games are told it jumped.
+    #[test]
+    fn an_object_let_go_in_a_wall_comes_back_out() {
+        let mut p = Props::new();
+        let walls = p.walls().expect("lobby walls");
+        let mut r = at(&p, FURY_SET, 0).record;
+        set_bit(&mut r, ASLEEP, false);
+        set_bit(&mut r, HELD, true);
+        p.observe(addr(), &message(&r));
+        let start = position(&r).map(|x| x as f32);
+        let axes = [[1.0f32, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+        let (d, t) = axes.into_iter().filter_map(|d| walls.first_hit(start, d.map(|x| x * 30.0)).map(|(t, _)| (d, t * 30.0))).find(|x| x.1 > 0.5).expect("a wall");
+        for i in 0..=400 {
+            let s = (t + 0.05) * i as f32 / 400.0;
+            set_position(&mut r, [0, 1, 2].map(|k| f64::from(start[k] + d[k] * s)));
+            p.observe(addr(), &message(&r));
+        }
+        let put = field(&r, PUT_BIT, 4);
+        p.on_release(addr(), FURY_SET, 0, 7);
+        let e = at(&p, FURY_SET, 0);
+        let b = e.body();
+        assert!(!walls.blocked(start, b.p, 0.0), "this side: {:?}", b.p);
+        assert!(b.depth(Some(walls), body::shape(false, FURY_SET, 0)) < 0.01, "clear of it: {}", b.depth(Some(walls), body::shape(false, FURY_SET, 0)));
+        assert_eq!((field(&e.record, PUT_BIT, 4), generation_of(&e.record)), ((put + 1) % GENERATIONS, 7));
+        assert!(e.owner.is_none() && e.sim.is_none() && !bit(&e.record, HELD));
     }
 
     /// The Fury a player bumped comes back to the server after a second,

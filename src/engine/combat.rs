@@ -776,6 +776,53 @@ impl Track {
         [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
     }
 
+    /// How far to each side `smooth` rounds the track's corners at `d` for a
+    /// payload moving at `pspeed` times the game's speed. The track is straight
+    /// lines between points about 0.6 m apart: at the game's speed native's own
+    /// path, but a faster payload visibly kinked at every point. 0 at the game's
+    /// speed and below, on checkpoints and at the ends, and on Fission's lift.
+    fn rounding(&self, d: f32, pspeed: f32) -> f32 {
+        if pspeed <= 1.0 {
+            return 0.0;
+        }
+        let lift = |&stop: &f32| {
+            let from = self.checkpoints.iter().copied().filter(|&c| c < stop).fold(0.0, f32::max);
+            (from..=stop).contains(&d)
+        };
+        if self.autodrive.iter().any(lift) {
+            return 0.0;
+        }
+        let stops = self.checkpoints.iter().chain(&self.autodrive);
+        stops.map(|s| (s - d).abs()).fold(pspeed.min(2.0) * 0.5, f32::min).min(d.max(0.0))
+    }
+
+    /// The track's mean position within `w` of `d` (`pos` for 0).
+    fn smooth(&self, d: f32, w: f32) -> [f32; 3] {
+        if w < 0.01 {
+            return self.pos(d);
+        }
+        let (from, to) = (d - w, d + w);
+        // Summed relative to the middle: f32 keeps its precision.
+        let c = self.pos(d);
+        let mut sum = [0.0; 3];
+        let (mut last, mut p) = (from, self.pos(from));
+        let inner = self.points.iter().filter(|e| e.1 > from && e.1 < to).map(|e| (e.1, e.2));
+        for (at, q) in inner.chain(std::iter::once((to, self.pos(to)))) {
+            for k in 0..3 {
+                sum[k] += (p[k] - c[k] + (q[k] - c[k])) * 0.5 * (at - last);
+            }
+            (last, p) = (at, q);
+        }
+        [0, 1, 2].map(|k| c[k] + sum[k] / (2.0 * w))
+    }
+
+    /// The rounded track's direction at `d`.
+    fn smooth_along(&self, d: f32, pspeed: f32) -> [f32; 3] {
+        let at = |d: f32| self.smooth(d, self.rounding(d, pspeed));
+        let (a, b) = (at((d - 0.1).max(0.0)), at((d + 0.1).min(self.end())));
+        [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    }
+
     /// Which way the payload faces at `dist`: along the track, always level
     /// (native's payload keeps +Y up). Where the track drops (Fission's lift
     /// after checkpoint 1: 2.79 m straight down) it faces the way it came,
@@ -1109,6 +1156,8 @@ pub struct Combat {
     track_vars: Vec<(u16, u64, u64, u64)>,
     /// Level vars from `track_vars` set so far.
     track_set: Vec<(u64, Val)>,
+    /// The doors toggled since the payload was last at the start.
+    doors_moved: Vec<u16>,
     /// Ability stations used or back so far (see `ABILITY_USED`).
     abilities: Vec<(u64, Val)>,
     /// EchoCombat's private match rules (VeilNet keeps them; see `set_echocombat`).
@@ -1195,6 +1244,7 @@ impl Combat {
             to_beat: None,
             track_vars: track_vars(level),
             track_set: Vec::new(),
+            doors_moved: Vec::new(),
             abilities: Vec::new(),
             ec: EchoRules::default(),
             unlock: 0,
@@ -1615,7 +1665,10 @@ impl Combat {
     }
 
     /// Back to the start of the track (a private match's second half): the
-    /// level vars as before the match, the payload where it began.
+    /// level vars as before the match, the payload where it began, and every
+    /// door that moved told to follow its var back. A door's script takes its
+    /// var over only on the toggle (EchoDecomp, cc091b460a1b35b2): the vars
+    /// alone left Fission's first section shut for the second half.
     fn reset_payload(&mut self) -> Vec<Out> {
         for &(_, var, _, before) in &self.track_vars {
             // A var the match created keeps its type tag.
@@ -1628,7 +1681,14 @@ impl Combat {
         let mut b = p.handle.to_le_bytes().to_vec();
         b.extend_from_slice(&p.cur_tp.to_le_bytes());
         p.sent = Some((0, 0, 0, 0));
-        vec![Out::Reliable(PAYLOAD_POS, b), Out::Reliable(PAYLOAD_MISC, misc(p.handle, (0, 0, 0, 0)))]
+        let mut out = vec![Out::Reliable(PAYLOAD_POS, b), Out::Reliable(PAYLOAD_MISC, misc(p.handle, (0, 0, 0, 0)))];
+        out.extend(std::mem::take(&mut self.doors_moved).into_iter().map(|h| Out::Event(FISSION_TOGGLE, OBJECT_MODULE, h, FILTER_ALL_ALT)));
+        out
+    }
+
+    /// EchoCombat PAYLOAD SPEED in quarters (private matches; 4 is the game's).
+    fn payload_speed(&self) -> u8 {
+        if self.private { self.ec.payload_speed.max(1) } else { 4 }
     }
 
     /// The capture point's script vars (native Dyson and Combustion, to the
@@ -2091,7 +2151,7 @@ impl Combat {
         let mut reached: Option<usize> = None;
         let mut first_reach: Option<(u16, u16)> = None;
         let mut door_open = false;
-        let pspeed = if self.private { self.ec.payload_speed.max(1) } else { 4 };
+        let pspeed = self.payload_speed();
         if let Some(p) = self.payload.as_mut() {
             let holders = &self.holders;
             let near = |team: u8| players.iter().filter(|(t, alive, _, slot)| *t == team && *alive && holders.contains(slot)).count() as u8;
@@ -2320,6 +2380,13 @@ impl Combat {
         if door_open {
             out.extend(self.announce(MOD_GAUSS_CHECKPOINT, &[GAUSS_DOOR_OPEN]));
             out.extend(gauss_doors(&GAUSS_CP1_DOORS));
+        }
+        for o in &out {
+            if let Out::Event(FISSION_TOGGLE, _, h, _) = o
+                && !self.doors_moved.contains(h)
+            {
+                self.doors_moved.push(*h);
+            }
         }
         let mut won = finished.then_some(Winner::Orange);
         // A private match's second half: the new attackers (orange now) win
@@ -2595,8 +2662,15 @@ impl Combat {
         };
         let mut d: Vec<u8> = (0..template.len() / 2).map(|i| u8::from_str_radix(&template[2 * i..2 * i + 2], 16).unwrap_or(0)).collect();
         d[8..16].copy_from_slice(&now_us.to_le_bytes());
-        let at = p.track.pos(p.dist);
-        let f = p.track.facing(p.dist);
+        let pspeed = f32::from(self.payload_speed()) / 4.0;
+        let round = p.track.rounding(p.dist, pspeed);
+        let at = p.track.smooth(p.dist, round);
+        let along = if round > 0.0 { p.track.smooth_along(p.dist, pspeed) } else { p.track.along(p.dist) };
+        let f = if round > 0.0 && along[0] * along[0] + along[2] * along[2] >= along[1] * along[1] {
+            [along[0], 0.0, along[2]]
+        } else {
+            p.track.facing(p.dist)
+        };
         let r = PHYS_HEAD_BITS + index * PHYS_RECORD_BITS;
         let pos = [at[0], at[1] + PAYLOAD_RIDE, at[2]];
         for (k, x) in pos.iter().enumerate() {
@@ -2606,8 +2680,12 @@ impl Combat {
         // Its speed along the track (rolling back: x SLOW_REVERSE), 0 held.
         let moving = p.hud.2 != 0 || p.autodrive_to.is_some();
         let v = if !moving || p.hold > 0.0 { 0.0 } else if p.speed < 0.0 { p.speed * SLOW_REVERSE } else { p.speed };
+        // What it really moves by: with the game's own speed sent for a x2
+        // payload, the clients ran it on too slowly and every update pulled it
+        // forward.
+        let v = v * pspeed;
         // Velocity along the track itself (down the lift too), not the level facing.
-        let m = p.track.along(p.dist);
+        let m = along;
         let l = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt().max(1e-6);
         for k in 0..3 {
             phys_set(&mut d, r + PHYS_VEL + 12 * k, 12, (m[k] / l * v * 32.0 + 1536.0).round().clamp(0.0, 4095.0) as u32);
@@ -3697,6 +3775,102 @@ mod tests {
         }
         assert_eq!(var(&c, VAR_GAUSS_DOOR), Some(Val::Lo32(0)));
         assert_eq!(open(&run(&mut c, 10.0, &away)), 0);
+    }
+
+    /// The doors a first half moved go back with their vars: each gets its
+    /// toggle again at the swap (Fission's first section stayed shut), once.
+    #[test]
+    fn doors_follow_their_vars_back_at_the_swap() {
+        let toggled = |v: &[Out]| -> Vec<u16> {
+            let mut t: Vec<u16> = v.iter().filter_map(|o| if let Out::Event(FISSION_TOGGLE, _, h, _) = o { Some(*h) } else { None }).collect();
+            t.sort_unstable();
+            t.dedup();
+            t
+        };
+        let back = 0x08d1_b9c7_8b33_f287;
+        let mut c = playing(fission());
+        c.set_private();
+        c.payload.as_mut().expect("p").next = 1;
+        c.payload.as_mut().expect("p").dist = c.payload.as_ref().expect("p").track.checkpoints[1] - 0.5;
+        let me = on_payload(&mut c, 1);
+        let v = run(&mut c, 2.0, &[me]);
+        assert_eq!(toggled(&v), [0xef, 0xf0, 0xf1, 0xf4, 0xf5, 0xf6]);
+        assert_eq!(var(&c, back), Some(Val::Raw(0x3f35_04f4_0000_0000)), "shut");
+        assert_eq!(toggled(&c.reset_payload()), [0xef, 0xf0, 0xf1, 0xf4, 0xf5, 0xf6]);
+        assert_eq!(var(&c, back), Some(Val::Raw(0x3f35_04f4_3f80_0000)), "open");
+        assert!(toggled(&c.reset_payload()).is_empty(), "once");
+    }
+
+    /// Every door of Surge a first half moved goes back at the swap, once.
+    #[test]
+    fn gauss_doors_go_back_at_the_swap() {
+        let has = |v: &[Out], h: u16| v.contains(&Out::Event(FISSION_TOGGLE, OBJECT_MODULE, h, FILTER_ALL_ALT));
+        let away = [(1u8, true, Some([500.0, 0.0, 0.0]), 0)];
+        let mut c = playing(gauss());
+        c.set_private();
+        c.payload.as_mut().expect("p").dist = 77.0;
+        let me = on_payload(&mut c, 1);
+        let v = run(&mut c, 2.0, &[me]);
+        assert!(!has(&v, 0x170));
+        let v = run(&mut c, 45.0, &away);
+        assert!(has(&v, 0x170) && has(&v, 0x173) && !has(&v, 0x160));
+        assert_eq!(var(&c, GAUSS_CP1_DOOR_VARS[0]), Some(Val::F32(0.0)));
+        c.payload.as_mut().expect("p").dist = 109.0;
+        let me = on_payload(&mut c, 1);
+        let v = run(&mut c, 3.0, &[me]);
+        assert!(has(&v, 0x160) && has(&v, 0x163));
+        c.payload.as_mut().expect("p").dist = 125.8;
+        let me = on_payload(&mut c, 1);
+        let v = run(&mut c, 1.0, &[me]);
+        assert!(!has(&v, 0x174));
+        let v = run(&mut c, 6.0, &away);
+        assert!(has(&v, 0x174) && has(&v, 0x175));
+        let v = c.reset_payload();
+        for h in (0x160..=0x163).chain(0x170..=0x175) {
+            assert!(has(&v, h), "{h:x}");
+        }
+        for k in GAUSS_CP1_DOOR_VARS.into_iter().chain(GAUSS_CP2_DOOR_VARS) {
+            assert_eq!(var(&c, k), Some(Val::F32(1.0)));
+        }
+        assert_eq!(var(&c, 0xa787_dc4a_965c_58c5), Some(Val::Raw(0x0000_022c_0000_0000)));
+    }
+
+    /// A x4 payload: where each update's velocity takes it is where the next
+    /// one puts it (nothing for the clients to pull back at every trackpoint),
+    /// and it still passes exactly through its checkpoints.
+    #[test]
+    fn a_fast_payload_runs_smoothly_over_the_trackpoints() {
+        let read = |d: &[u8], at: usize, n: usize| (0..n).fold(0u32, |v, k| v | u32::from(d[(at + k) >> 3] >> ((at + k) & 7) & 1) << k);
+        for (mut c, index) in [(playing(gauss()), 0), (playing(fission()), 3)] {
+            c.set_private();
+            c.set_echocombat(EchoRules { rate: 4, payload_speed: 16, paused: false });
+            let r = PHYS_HEAD_BITS + index * PHYS_RECORD_BITS;
+            let state = |c: &Combat| {
+                let d = c.payload_physics(1).expect("physics");
+                let p = [0, 1, 2].map(|k| read(&d, r + PHYS_POS + 19 * k, 19) as f32 / 1000.0 - 250.0);
+                let v = [0, 1, 2].map(|k| (read(&d, r + PHYS_VEL + 12 * k, 12) as f32 - 1536.0) / 32.0);
+                (p, v)
+            };
+            let dt = 1.0 / 60.0;
+            let me = on_payload(&mut c, 1);
+            run(&mut c, 1.5, &[me]);
+            let (mut worst, mut last) = (0.0f32, state(&c));
+            while c.payload_dist().expect("d") < 50.0 {
+                let me = on_payload(&mut c, 1);
+                c.step(dt, &[me]);
+                let now = state(&c);
+                let off = [0, 1, 2].map(|k| last.0[k] + last.1[k] * dt - now.0[k]);
+                worst = worst.max(dist(off, [0.0; 3]));
+                last = now;
+            }
+            assert!(dist(last.1, [0.0; 3]) > 4.0, "fast: {:?}", last.1);
+            assert!(worst < 0.012, "off by {worst} m");
+            let t = &c.payload.as_ref().expect("p").track;
+            for &cp in &t.checkpoints {
+                assert_eq!(t.rounding(cp, 4.0), 0.0);
+            }
+            assert_eq!(t.rounding(20.0, 1.0), 0.0);
+        }
     }
 
     /// Every door var is one the level has, shut to begin with.

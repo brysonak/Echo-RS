@@ -3,6 +3,23 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## Unreleased
+
+### Fixed
+- Private payload matches on Fission and Surge (Gauss): the doors go back for
+  the second half, a restart and a rematch. The server reset their state but
+  never told the clients' doors to follow it, so the first section could stay
+  shut.
+- A payload sped up with PAYLOAD SPEED moves smoothly. Clients were sent the
+  normal speed with it, so every update pulled it forward, and its corners at
+  the track's points are now rounded. At normal speed nothing changes.
+- A manual vent counts even when the server's own shot count had already
+  called the gun overheated, which PULSAR reaches most easily: the heat meter
+  ignored the vent then.
+- Lobby props no longer jam in walls and rattle there. One that jitters on
+  the spot in its owner's game is taken back by the server and put to rest;
+  one let go of inside a wall comes back out on the side it went in from.
+
 ## 0.8.3 (2026-12-23)
 
 ### Fixed

@@ -1800,8 +1800,15 @@ impl Gear {
             }
             VENT_MANUAL => {
                 let h = self.heat.entry(from).or_default();
-                if !h.overheated && h.level > 0.0 {
-                    tracing::debug!(%from, level = h.level, rate = h.vent_rate, "gun vented by hand");
+                // The client only sends it with heat on a gun that is not
+                // already venting, so an overheat here is one this server
+                // counted from the shots and the gun never had. Ignoring the
+                // vent then left the meter draining at the overheat's rate:
+                // PULSAR's especially, the gun whose shots all come inside
+                // its cooldown delay.
+                if h.level > 0.0 {
+                    tracing::debug!(%from, level = h.level, rate = h.vent_rate, counted_overheat = h.overheated, "gun vented by hand");
+                    h.overheated = false;
                     h.manual_vent = true;
                     h.last_tick = now;
                 }
@@ -4536,6 +4543,20 @@ mod tests {
         assert!((start - heat(&g) - 0.3).abs() < 0.01, "0.6/s: {start} -> {}", heat(&g));
         g.cool_guns(at + Duration::from_secs(3));
         assert_eq!(heat(&g), 0.0);
+        // The server's own count said overheated, the client's gun did not:
+        // the vent is the client's to say.
+        let o = at + Duration::from_secs(10);
+        for i in 0..60 {
+            g.heat_shot(me, 9.0, o + Duration::from_millis(50 * i));
+        }
+        assert_eq!(heat(&g), 1.0);
+        let at = o + Duration::from_secs(3);
+        g.cool_guns(at);
+        let start = heat(&g);
+        g.vent_event(me, VENT_MANUAL, at);
+        g.cool_guns(at + Duration::from_millis(500));
+        assert!((start - heat(&g) - 0.3).abs() < 0.01, "0.6/s after a counted overheat: {start} -> {}", heat(&g));
+        g.cool_guns(at + Duration::from_secs(3));
         // Shooting again builds up from 0; a gun taken from its stand is 0.
         g.heat_shot(me, 9.0, v + Duration::from_secs(3));
         assert!(heat(&g) > 0.0);
