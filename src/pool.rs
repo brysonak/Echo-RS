@@ -103,7 +103,7 @@ impl Pool {
                     let snap = self.hub.embedded_snapshot();
                     instances
                         .iter()
-                        .filter(|(_, i)| !snap.iter().any(|(p, idle)| *p == i.inst.port && idle.is_none()))
+                        .filter(|(idx, i)| !engine::hosting(**idx) && !snap.iter().any(|(p, idle)| *p == i.inst.port && idle.is_none()))
                         .map(|(idx, _)| *idx)
                         .collect()
                 }

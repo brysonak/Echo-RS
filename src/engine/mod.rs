@@ -19,6 +19,7 @@ pub mod filter;
 pub mod god;
 pub mod replay;
 pub mod goal;
+mod link;
 pub mod msg;
 pub mod props;
 pub mod rules;
@@ -35,7 +36,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
+use link::Link;
 use crate::wire::pb;
 use crate::wire::pb::envelope::Message as Em;
 use prost::Message as _;
@@ -179,36 +180,9 @@ async fn run(idx: u32, socket: UdpSocket, url: String, mut stop: watch::Receiver
     let port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
     let _unlist = Unlist(idx);
     publish(idx, port, None);
-    let mut backoff = Duration::from_millis(200);
-    loop {
-        if *stop.borrow() {
-            return;
-        }
-        let ws = match tokio_tungstenite::connect_async(url.as_str()).await {
-            Ok((ws, _)) => ws,
-            Err(e) => {
-                debug!(instance = idx, error = %e, "backend not reachable; retrying");
-                tokio::select! {
-                    _ = tokio::time::sleep(backoff) => {}
-                    _ = stop.changed() => return,
-                }
-                backoff = (backoff * 2).min(Duration::from_secs(5));
-                continue;
-            }
-        };
-        backoff = Duration::from_millis(200);
-        let ended = serve(idx, port, &socket, ws, &mut stop, cfg).await;
-        publish(idx, port, None);
-        if ended {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    serve(idx, port, &socket, Link::new(url), &mut stop, cfg).await;
 }
 
-type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-/// One backend connection. Returns true when the instance should stop.
 /// Server frames for every game server, from one thread that sleeps to each
 /// frame's own time. A tokio interval lands on whole milliseconds, so 120 Hz
 /// frames came 8, 8 and 9 ms apart, and each client saw everyone's states
@@ -256,8 +230,7 @@ fn frame_ticks() -> watch::Receiver<u64> {
         .subscribe()
 }
 
-async fn serve(idx: u32, port: u16, socket: &UdpSocket, ws: Ws, stop: &mut watch::Receiver<bool>, cfg: EngineConfig) -> bool {
-    let (mut tx, mut rx) = ws.split();
+fn registration(idx: u32, port: u16) -> WsMsg {
     let reg = env(Em::GameServerRegistration(pb::GameServerRegistrationMessage {
         server_id: u64::from(idx) << 16 | u64::from(port),
         internal_ip_address: "127.0.0.1".into(),
@@ -267,9 +240,12 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, ws: Ws, stop: &mut watch
         installed_levels: filter::installed_levels(),
         ..Default::default()
     }));
-    if tx.send(WsMsg::Binary(reg.encode_to_vec())).await.is_err() {
-        return false;
-    }
+    WsMsg::Binary(reg.encode_to_vec())
+}
+
+/// Runs the instance until it is stopped. Its session does not depend on the
+/// backend connection (see `link.rs`).
+async fn serve(idx: u32, port: u16, socket: &UdpSocket, mut link: Link, stop: &mut watch::Receiver<bool>, cfg: EngineConfig) {
     let mut session: Option<Session> = None;
     // Players' keys that came just before their session (nakama sends them early).
     let mut early_keys: Vec<pb::SnsLobbySessionSuccessV5Message> = Vec::new();
@@ -287,7 +263,15 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, ws: Ws, stop: &mut watch
     let mut wakes: u64 = 0;
     let mut wakes_logged = Instant::now();
     let mut published = (Instant::now(), false);
-    let result = loop {
+    // How often the backend dropped the running match without a kick.
+    let mut dropped = 0u32;
+    loop {
+        if *stop.borrow() && session.is_none() {
+            return;
+        }
+        // The backend no longer has the running match: leave it (after `outbox`).
+        let mut detach = false;
+        let live = session.is_some();
         // The status snapshot: each second, and at once when a session starts or ends.
         if published.0.elapsed() >= Duration::from_secs(1) || published.1 != session.is_some() {
             publish(idx, port, session.as_ref());
@@ -321,22 +305,55 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, ws: Ws, stop: &mut watch
                     outbox.push(session_event(s.info.lobby, pb::lobby_session_event_message::Code::Ended));
                 }
                 for e in outbox.drain(..) {
-                    let _ = tx.send(WsMsg::Binary(e.encode_to_vec())).await;
+                    link.push(e).await;
                 }
-                let _ = tx.close().await;
-                break true;
+                link.close().await;
+                return;
             }
-            m = rx.next() => {
-                let data = match m {
-                    Some(Ok(WsMsg::Binary(d))) => d,
-                    Some(Ok(WsMsg::Ping(p))) => { let _ = tx.send(WsMsg::Pong(p)).await; continue }
-                    Some(Ok(WsMsg::Text(t))) => { on_mute(idx, &t, session.as_mut()); continue }
-                    Some(Ok(WsMsg::Close(_))) | None | Some(Err(_)) => break false,
-                    Some(Ok(_)) => continue,
-                };
-                let Ok(e) = pb::Envelope::decode(data.as_slice()) else { continue };
-                on_fleet(idx, port, e, &mut session, &mut early_keys, &mut outbox, cfg);
-            }
+            ev = link.next(live) => match ev {
+                link::Event::Up => {
+                    // With a match running, the bridge asks for it first.
+                    if !link.resuming {
+                        link.restate(false);
+                        link.send_now(registration(idx, port)).await;
+                    }
+                }
+                link::Event::Down => if let Some(s) = session.as_mut() {
+                    s.backend_lost();
+                    outbox.append(&mut s.fleet_out);
+                },
+                link::Event::Msg(WsMsg::Binary(d)) => {
+                    let Ok(e) = pb::Envelope::decode(d.as_slice()) else { continue };
+                    if matches!(e.message, Some(Em::GameServerRegistrationSuccess(_) | Em::LobbySessionCreate(_))) && !link.registered {
+                        link.on_registered().await;
+                        if let Some(s) = session.as_mut() {
+                            info!(instance = idx, lobby = %s.info.lobby, players = s.people(), "the backend is back and has the match again");
+                            s.backend_back();
+                            outbox.append(&mut s.fleet_out);
+                        }
+                    }
+                    detach = on_fleet(idx, port, e, &mut session, &mut early_keys, &mut outbox, cfg);
+                }
+                link::Event::Msg(WsMsg::Ping(p)) => link.send_now(WsMsg::Pong(p)).await,
+                link::Event::Msg(WsMsg::Text(t)) => match serde_json::from_str::<ResumeWord>(&t) {
+                    Ok(w) if w.resume == "send" => {
+                        let offer = session.as_ref().map(|s| serde_json::json!({ "lobby_id": s.info.lobby, "entrant_ids": s.entrants() }));
+                        link.restate(offer.is_some());
+                        link.send_now(WsMsg::Text(serde_json::json!({ "resume": offer }).to_string())).await;
+                        link.send_now(registration(idx, port)).await;
+                    }
+                    Ok(_) => {
+                        if let Some(s) = session.as_ref() {
+                            info!(instance = idx, lobby = %s.info.lobby, players = s.people(), "the backend cannot take the match back; it goes on without it to its end");
+                            link.give_up_resuming();
+                        } else {
+                            link.hang_up();
+                        }
+                    }
+                    Err(_) => on_mute(idx, &t, session.as_mut()),
+                },
+                link::Event::Msg(_) => {}
+            },
             r = socket.recv_from(&mut buf) => {
                 let Ok((n, from)) = r else { continue };
                 handle_datagram(socket, &mut session, &mut veil, from, &buf[..n]).await;
@@ -420,16 +437,48 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, ws: Ws, stop: &mut watch
             }
         }
         for e in outbox.drain(..) {
-            if tx.send(WsMsg::Binary(e.encode_to_vec())).await.is_err() {
-                break;
-            }
+            link.push(e).await;
         }
-    };
-    if let Some(mut s) = session.take() {
-        s.close();
-        send_udp(socket, &mut s).await;
+        if live && session.is_none() {
+            link.match_over();
+            dropped = 0;
+        }
+        if detach && let Some(s) = session.as_mut() {
+            dropped += 1;
+            warn!(instance = idx, lobby = %s.info.lobby, players = s.people(), "the backend dropped the match with players still in it; the match goes on");
+            if dropped < MAX_DROPPED {
+                link.hang_up();
+            } else {
+                link.give_up_resuming();
+            }
+            s.backend_lost();
+            s.fleet_out.clear();
+        }
     }
-    result
+}
+
+/// A match the backend took back and dropped again this often is played to
+/// its end without it.
+const MAX_DROPPED: u32 = 3;
+
+/// The bridge's word on a running match (see `link.rs`).
+#[derive(serde::Deserialize)]
+struct ResumeWord {
+    resume: String,
+}
+
+/// Whether this game server has a session: the backend may think it idle
+/// while it is away.
+pub fn hosting(idx: u32) -> bool {
+    LIVE.lock().get(&idx).is_some_and(has_session)
+}
+
+pub fn hosting_any() -> bool {
+    LIVE.lock().values().any(has_session)
+}
+
+fn has_session(v: &serde_json::Value) -> bool {
+    v.get("session").is_some_and(|s| !s.is_null())
 }
 
 /// Draining for an update: every running match stops taking players, no new
@@ -690,6 +739,8 @@ fn on_mute(idx: u32, text: &str, session: Option<&mut Session>) {
     info!(instance = idx, lobby = %s.info.lobby, muted = m.muted, entrants = ?m.entrant_ids, changed, "server mute");
 }
 
+/// A message from the backend. True: the backend no longer has the running
+/// match, though people are playing it.
 fn on_fleet(
     idx: u32,
     port: u16,
@@ -698,21 +749,33 @@ fn on_fleet(
     early_keys: &mut Vec<pb::SnsLobbySessionSuccessV5Message>,
     out: &mut Vec<pb::Envelope>,
     cfg: EngineConfig,
-) {
-    let Some(m) = e.message else { return };
+) -> bool {
+    let Some(m) = e.message else { return false };
     match m {
         Em::GameServerRegistrationSuccess(r) => {
             debug!(instance = idx, port, server_id = r.server_id, external_ip = %r.external_ip_address, "registered");
         }
         Em::LobbySessionCreate(c) => {
+            let info = session_info(&c);
+            if let Some(s) = session.as_ref() {
+                if s.info.lobby == info.lobby {
+                    debug!(instance = idx, lobby = %info.lobby, "session already running");
+                    return false;
+                }
+                // The backend lost its place (it dropped the match, or
+                // restarted): nobody is thrown out for another match.
+                if s.wanted() {
+                    out.push(session_event(info.lobby, pb::lobby_session_event_message::Code::Ended));
+                    return true;
+                }
+            }
             if let Some(mut old) = session.take() {
                 old.close();
             }
-            let info = session_info(&c);
             if draining() {
                 info!(instance = idx, port, lobby = %info.lobby, "session refused: draining for an update");
                 out.push(session_event(info.lobby, pb::lobby_session_event_message::Code::Ended));
-                return;
+                return false;
             }
             if !filter::allows(info.mode, info.level) {
                 warn!(
@@ -721,7 +784,7 @@ fn on_fleet(
                     "session refused: mode or map not hosted here"
                 );
                 out.push(session_event(info.lobby, pb::lobby_session_event_message::Code::Ended));
-                return;
+                return false;
             }
             info!(
                 instance = idx, port, lobby = %info.lobby,
@@ -731,6 +794,8 @@ fn on_fleet(
             let lobby = info.lobby;
             let mut sess = Session::new(info, cfg.arena_min_per_team);
             sess.set_relay_hold(cfg.session_relay_hold());
+            #[cfg(test)]
+            sess.seat_for_test(&c.settings_json);
             for k in early_keys.drain(..) {
                 if k.lobby_id.parse::<Uuid>().map_or(true, |l| l == lobby || l.is_nil()) {
                     sess.add_keys(&k);
@@ -768,6 +833,21 @@ fn on_fleet(
             }
         }
         Em::LobbySessionEvent(ev) if ev.code == pb::lobby_session_event_message::Code::Ended as i32 => {
+            // Not this session's (a parked one the backend gave up).
+            if session.as_ref().is_some_and(|s| ev.lobby_session_id.parse::<Uuid>().is_ok_and(|l| l != s.info.lobby)) {
+                return false;
+            }
+            // To end a match the backend removes its players first. Without
+            // that, it only lost its own connections to them (their login
+            // dropped), and they are still playing.
+            if session.as_ref().is_some_and(Session::wanted) {
+                return true;
+            }
+            // On its way out: a finished match, or everyone was just told to
+            // go. It closes by itself, once they have heard.
+            if session.as_ref().is_some_and(Session::leaving) {
+                return false;
+            }
             if let Some(mut s) = session.take() {
                 info!(instance = idx, lobby = %s.info.lobby, frames = s.frames_run(), "backend ended the session");
                 s.close();
@@ -776,6 +856,7 @@ fn on_fleet(
         }
         _ => {}
     }
+    false
 }
 
 #[cfg(test)]

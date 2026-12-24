@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use axum::extract::ws::{Message as AxMsg, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
@@ -49,6 +49,17 @@ const NAKAMA_SAVE_LOADOUT: u64 = 0x7777_7777_7777_0B00;
 /// atlas's `ERGameServerMuteEntrants`: null-terminated JSON
 /// `{"entrant_ids":[..],"muted":bool}`. It goes to the engine as a text frame.
 const NAKAMA_MUTE_ENTRANTS: u64 = 0x7777_7777_7777_0C00;
+/// atlas's `ERGameServerResumeMatch`: null-terminated JSON
+/// `{"lobby_id":..,"entrant_ids":[..]}`, sent before the registration by a
+/// game server that still has a match from before it lost its connection.
+const NAKAMA_RESUME_MATCH: u64 = 0x7777_7777_7777_0D00;
+/// The answer to it: `{"ok":bool,"retry":bool,"reason":".."}`. Before that,
+/// `{"ready":true}` answers `resume=1` in the address: this atlas knows
+/// `NAKAMA_RESUME_MATCH`. (Not a header: proxies in front of atlas accept
+/// the socket themselves and drop those.)
+const NAKAMA_RESUME_RESULT: u64 = 0x7777_7777_7777_0E00;
+/// A backend that has not said by then that it takes matches back can't.
+const RESUME_READY_WAIT: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(10) };
 /// `SNSUserServerProfileUpdateRequest`, sent to EchoRelay's login service.
 const PROFILE_UPDATE_REQUEST: u64 = 0xd298_6849_b36b_9c72;
 /// `SNSRemoteLogSetv3`: a game's JSON logs to the backend. Native's game
@@ -243,23 +254,29 @@ impl Upstreams {
         let now = self.start.elapsed().as_millis() as u64;
         self.instances
             .iter()
-            .filter(|e| !e.busy.load(Ordering::Relaxed) && now.saturating_sub(e.idle_since_ms.load(Ordering::Relaxed)) >= min_idle.as_millis() as u64)
+            .filter(|e| !self.in_use(e) && now.saturating_sub(e.idle_since_ms.load(Ordering::Relaxed)) >= min_idle.as_millis() as u64)
             .map(|e| *e.key())
             .collect()
     }
     pub fn busy_ids(&self) -> Vec<u32> {
-        self.instances.iter().filter(|e| e.busy.load(Ordering::Relaxed)).map(|e| *e.key()).collect()
+        self.instances.iter().filter(|e| self.in_use(e)).map(|e| *e.key()).collect()
+    }
+    /// Busy, or with a session the backend does not know of just now.
+    fn in_use(&self, e: &dashmap::mapref::multiple::RefMulti<'_, u32, Arc<InstanceState>>) -> bool {
+        e.busy.load(Ordering::Relaxed) || crate::engine::hosting(*e.key())
     }
     pub fn busy_count(&self) -> usize {
-        self.instances.iter().filter(|e| e.busy.load(Ordering::Relaxed)).count()
+        self.instances.iter().filter(|e| self.in_use(e)).count()
     }
 }
 
-pub async fn upstream_ws(State(app): State<App>, ConnectInfo(addr): ConnectInfo<SocketAddr>, Path(idx): Path<u32>, ws: WebSocketUpgrade) -> Response {
+pub async fn upstream_ws(State(app): State<App>, ConnectInfo(addr): ConnectInfo<SocketAddr>, Path(idx): Path<u32>, Query(q): Query<HashMap<String, String>>, ws: WebSocketUpgrade) -> Response {
     if !addr.ip().to_canonical().is_loopback() {
         return (axum::http::StatusCode::FORBIDDEN, "local game servers only").into_response();
     }
     let up = app.upstreams.clone();
+    // The game server still has a match (engine/link.rs).
+    let resume = q.contains_key("resume");
     ws.on_upgrade(move |mut s| async move {
         up.set_busy(idx, false);
         if matches!(up.backend, Backend::Builtin) {
@@ -272,8 +289,8 @@ pub async fn upstream_ws(State(app): State<App>, ConnectInfo(addr): ConnectInfo<
             return;
         }
         let r = match up.backend.clone() {
-            Backend::Nakama { url } => bridge_nakama(&up, idx, s, &url).await,
-            Backend::EchoRelay { url } => bridge_echorelay(&up, idx, s, &url).await,
+            Backend::Nakama { url } => bridge_nakama(&up, idx, s, &url, resume).await,
+            Backend::EchoRelay { url } => bridge_echorelay(&up, idx, s, &url, resume).await,
             Backend::Builtin => Ok(()),
         };
         up.set_busy(idx, false);
@@ -333,13 +350,107 @@ fn ended(m: Option<Result<TMsg, tokio_tungstenite::tungstenite::Error>>) -> Stri
     }
 }
 
-async fn bridge_nakama(up: &Upstreams, idx: u32, local: WebSocket, url: &str) -> Result<()> {
-    if is_serverdb(url) {
-        return bridge_echorelay(up, idx, local, url).await;
+/// The bridge's word to its game server that the backend takes a match back,
+/// or does not.
+fn resume_word(word: &str) -> AxMsg {
+    AxMsg::Text(serde_json::json!({ "resume": word }).to_string())
+}
+
+#[derive(serde::Deserialize)]
+struct ResumeResult {
+    #[serde(default)]
+    ready: bool,
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    retry: bool,
+    #[serde(default)]
+    reason: String,
+}
+
+/// The backend's next word about the running match.
+async fn resume_result<S>(remote: &mut S) -> Result<ResumeResult>
+where
+    S: futures_util::Sink<TMsg, Error = tokio_tungstenite::tungstenite::Error> + futures_util::Stream<Item = Result<TMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    loop {
+        match remote.next().await {
+            Some(Ok(TMsg::Binary(d))) => {
+                for (symbol, p) in sns::split(&d)? {
+                    if symbol == NAKAMA_RESUME_RESULT {
+                        return serde_json::from_slice(p.strip_suffix(&[0]).unwrap_or(p)).context("the answer about the match");
+                    }
+                }
+            }
+            Some(Ok(TMsg::Ping(p))) => remote.send(TMsg::Pong(p)).await?,
+            Some(Ok(m)) if !matches!(m, TMsg::Close(_)) => {}
+            other => bail!("{}", ended(other)),
+        }
     }
-    let url = up.instance_url(idx, url).await;
-    let (remote, _) = tokio::time::timeout(REG_RETRY, tokio_tungstenite::connect_async(url.as_str())).await.context("nakama did not answer the connection")?.context("connecting to nakama")?;
+}
+
+/// Offers the game server's running match to the backend. `Some(true)`: it
+/// takes it, and the registration (next on `local`) brings it back.
+/// `Some(false)`: the match ended meanwhile, a plain registration follows.
+/// `None`: the backend can't, and the game server knows. An error: not now.
+async fn offer_match<S>(idx: u32, local: &mut WebSocket, remote: &mut S) -> Result<Option<bool>>
+where
+    S: futures_util::Sink<TMsg, Error = tokio_tungstenite::tungstenite::Error> + futures_util::Stream<Item = Result<TMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let supported = match tokio::time::timeout(RESUME_READY_WAIT, resume_result(remote)).await {
+        Ok(r) => r?.ready,
+        Err(_) => false,
+    };
+    if !supported {
+        info!(instance = idx, "this backend cannot take a running match back");
+        let _ = local.send(resume_word("no")).await;
+        return Ok(None);
+    }
+    local.send(resume_word("send")).await?;
+    let offer = loop {
+        match tokio::time::timeout(REG_RETRY, local.recv()).await.context("the game server did not say what it is playing")? {
+            Some(Ok(AxMsg::Text(t))) => break serde_json::from_str::<serde_json::Value>(&t)?["resume"].take(),
+            Some(Ok(AxMsg::Ping(_) | AxMsg::Pong(_))) => {}
+            _ => return Ok(None),
+        }
+    };
+    if offer.is_null() {
+        return Ok(Some(false));
+    }
+    let mut json = offer.to_string().into_bytes();
+    json.push(0);
+    let mut out = Vec::new();
+    sns::frame(&mut out, NAKAMA_RESUME_MATCH, &json);
+    remote.send(TMsg::Binary(out)).await?;
+    let r = tokio::time::timeout(REG_RETRY, resume_result(remote)).await.context("no answer about the running match")??;
+    if r.ok {
+        return Ok(Some(true));
+    }
+    if r.retry {
+        bail!("the backend cannot take the match back yet: {}", r.reason);
+    }
+    warn!(instance = idx, reason = %r.reason, "the backend does not take the match back");
+    let _ = local.send(resume_word("no")).await;
+    Ok(None)
+}
+
+async fn bridge_nakama(up: &Upstreams, idx: u32, mut local: WebSocket, url: &str, resume: bool) -> Result<()> {
+    if is_serverdb(url) {
+        return bridge_echorelay(up, idx, local, url, resume).await;
+    }
+    let mut url = up.instance_url(idx, url).await;
+    if resume {
+        url.push_str("&resume=1");
+    }
+    let (mut remote, _) = tokio::time::timeout(REG_RETRY, tokio_tungstenite::connect_async(url.as_str())).await.context("nakama did not answer the connection")?.context("connecting to nakama")?;
     debug!(instance = idx, "bridged to nakama");
+    let mut resuming = false;
+    if resume {
+        match offer_match(idx, &mut local, &mut remote).await? {
+            Some(r) => resuming = r,
+            None => return Ok(()),
+        }
+    }
     let (mut rtx, mut rrx) = remote.split();
     let (mut ltx, mut lrx) = local.split();
     let mut registered = false;
@@ -394,7 +505,11 @@ async fn bridge_nakama(up: &Upstreams, idx: u32, local: WebSocket, url: &str) ->
                                     up.gate.registered(idx);
                                 }
                                 Some(Em::Error(e)) if !registered => {
-                                    up.gate.refuse(idx, &e.message);
+                                    if resuming {
+                                        ltx.send(resume_word("no")).await?;
+                                    } else {
+                                        up.gate.refuse(idx, &e.message);
+                                    }
                                     bail!("nakama refused the registration: {}", e.message);
                                 }
                                 _ => {}
@@ -417,7 +532,9 @@ async fn bridge_nakama(up: &Upstreams, idx: u32, local: WebSocket, url: &str) ->
 /// item_equipped log alone (which knows only the item, not its slot).
 /// `server_mute`: it mutes a player's voice when told to
 /// (`NAKAMA_MUTE_ENTRANTS`).
-const FEATURES: &str = "save_loadout,server_mute";
+/// `resume_match`: its match goes on when the connection is lost, and it
+/// comes back with it (`NAKAMA_RESUME_MATCH`).
+const FEATURES: &str = "save_loadout,server_mute,resume_match";
 
 /// The JSON of a server mute message, for the engine; None when unreadable.
 fn mute_text(payload: &[u8]) -> Option<String> {
@@ -600,12 +717,28 @@ async fn dial_serverdb(url: &str) -> Result<tokio_tungstenite::WebSocketStream<t
     }
 }
 
-async fn bridge_echorelay(up: &Upstreams, idx: u32, local: WebSocket, url: &str) -> Result<()> {
+async fn bridge_echorelay(up: &Upstreams, idx: u32, mut local: WebSocket, url: &str, resume: bool) -> Result<()> {
     // (nakama behind a /serverdb path reads the features too; EchoRelay
     // ignores query keys it does not know.)
-    let url = up.instance_url(idx, url).await;
-    let remote = tokio::time::timeout(REG_RETRY, dial_serverdb(&url)).await.context("the ServerDB did not answer the connection")??;
+    let mut url = up.instance_url(idx, url).await;
+    if resume {
+        url.push_str("&resume=1");
+    }
+    let mut remote = tokio::time::timeout(REG_RETRY, dial_serverdb(&url)).await.context("the ServerDB did not answer the connection")??;
     debug!(instance = idx, "connected to EchoRelay ServerDB");
+    let mut resuming = false;
+    if resume {
+        match offer_match(idx, &mut local, &mut remote).await? {
+            Some(r) => resuming = r,
+            None => return Ok(()),
+        }
+        if resuming {
+            // Only nakama takes a match back.
+            up.backend_nakama.store(true, Ordering::Relaxed);
+            up.wide_registration.store(true, Ordering::Relaxed);
+            up.registration_confirmed.store(true, Ordering::Relaxed);
+        }
+    }
     let mut nakama = false;
     let mut registering = false;
     let mut registered = false;
@@ -704,7 +837,11 @@ async fn bridge_echorelay(up: &Upstreams, idx: u32, local: WebSocket, url: &str)
                                 if let Ok(env) = pb::Envelope::decode(payload) {
                                     match env.message {
                                         Some(Em::Error(e)) if !registered => {
-                                            up.gate.refuse(idx, &e.message);
+                                            if resuming {
+                                                ltx.send(resume_word("no")).await?;
+                                            } else {
+                                                up.gate.refuse(idx, &e.message);
+                                            }
                                             bail!("nakama refused the registration (code {}): {}", e.code, e.message);
                                         }
                                         Some(Em::Error(e)) => warn!(instance = idx, code = e.code, reason = %e.message, "nakama reported an error"),
@@ -718,6 +855,10 @@ async fn bridge_echorelay(up: &Upstreams, idx: u32, local: WebSocket, url: &str)
                                                 info!(instance = idx, "registering again so nakama gets this server's map list");
                                                 return Ok(());
                                             }
+                                        }
+                                        // nakama has no legacy message for the end of a session.
+                                        Some(Em::LobbySessionEvent(e)) if e.code == pb::lobby_session_event_message::Code::Ended as i32 => {
+                                            ltx.send(AxMsg::Binary(env_msg(Em::LobbySessionEvent(e)).encode_to_vec())).await?;
                                         }
                                         _ => {}
                                     }
@@ -740,7 +881,9 @@ async fn bridge_echorelay(up: &Upstreams, idx: u32, local: WebSocket, url: &str)
                                     // A refusal of the very first layout tried may only
                                     // mean the other layout; any other refusal is final.
                                     let flipped = retry_layout(up, idx, registering, nakama);
-                                    if symbol == sym::ER_REGISTRATION_FAILURE && flipped != Some(0) {
+                                    if resuming {
+                                        ltx.send(resume_word("no")).await?;
+                                    } else if symbol == sym::ER_REGISTRATION_FAILURE && flipped != Some(0) {
                                         up.gate.refuse(idx, &e.to_string());
                                     }
                                     error!(instance = idx, error = %e, "ServerDB");
@@ -783,6 +926,9 @@ use tokio::time::Instant as TInstant;
 /// up to `REG_RETRY_MAX` while it keeps failing).
 const REG_RETRY: Duration = Duration::from_secs(10);
 const REG_RETRY_MAX: Duration = Duration::from_secs(300);
+/// The same while a match runs: its players should not wait long for the
+/// backend to have it again.
+const REG_RETRY_MAX_HOSTING: Duration = Duration::from_secs(20);
 /// Once one game server has registered, this many register at a time.
 const REG_CHUNK: usize = 5;
 
@@ -932,7 +1078,7 @@ impl Gate {
         if failed && !s.refused && !s.gave_up.contains(&idx) {
             let n = if was_registered { 1 } else { s.fails.get(&idx).copied().unwrap_or(0) + 1 };
             s.fails.insert(idx, n);
-            let wait = if quick { Duration::from_secs(1) } else { (REG_RETRY * 2u32.saturating_pow((n - 1).min(8))).min(REG_RETRY_MAX) };
+            let wait = if quick { Duration::from_secs(1) } else { (REG_RETRY * 2u32.saturating_pow((n - 1).min(8))).min(if crate::engine::hosting_any() { REG_RETRY_MAX_HOSTING } else { REG_RETRY_MAX }) };
             let at = TInstant::now() + wait;
             s.next_at.insert(idx, at);
             // The backend is not answering: back to one game server trying.
@@ -946,6 +1092,10 @@ impl Gate {
         self.changed.notify_waiters();
     }
 }
+
+#[cfg(test)]
+#[path = "outage_tests.rs"]
+mod outage_tests;
 
 #[cfg(test)]
 mod gate_tests {

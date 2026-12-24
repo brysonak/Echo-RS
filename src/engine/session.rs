@@ -2182,6 +2182,10 @@ pub struct Session {
     pub udp_out: Vec<(SocketAddr, Vec<u8>)>,
     pub last_activity: Instant,
     pub ever_joined: bool,
+    /// The backend is away: nobody can accept a player but this server.
+    offline: bool,
+    /// The backend is removing everyone to end the session.
+    backend_ending: bool,
     /// A public match over and everyone sent back to the lobby: the session
     /// ends at this time whoever is still here, so the server goes idle and
     /// nobody (a `-lobbyid` join, the matchmaker) lands in the finished game.
@@ -2554,6 +2558,8 @@ impl Session {
             rules_base: 0,
             rules_done: 0,
             join_locked: false,
+            offline: false,
+            backend_ending: false,
             started: Instant::now(),
             started_us: None,
             arena,
@@ -3856,6 +3862,12 @@ impl Session {
         p.stage = Stage::AwaitingAccept;
         let eid = p.entrant_id;
         debug!(%from, slot, entrant = %eid, "join request");
+        if self.offline {
+            // The backend is away: it gave them their keys before it went.
+            self.assign_team(from);
+            self.send_join_sequence(from);
+            return;
+        }
         self.fleet_out.push(env(Em::LobbyEntrantConnected(pb::LobbyEntrantsConnectedMessage {
             lobby_session_id: self.info.lobby.to_string(),
             entrant_ids: vec![eid.to_string()],
@@ -3873,6 +3885,9 @@ impl Session {
     /// it dropped players whose match was fine; one whose game really went
     /// leaves by its disconnect or the peer timeout anyway.
     pub fn on_accept(&mut self, ids: &[String], accepted: bool, code: i32) {
+        if !accepted && code == pb::lobby_entrants_reject_message::Code::LobbyEnding as i32 {
+            self.backend_ending = true;
+        }
         for id in ids {
             let Ok(eid) = id.parse::<Uuid>() else { continue };
             let Some((addr, stage)) = self.peers.iter().find(|(_, p)| p.entrant_id == eid).map(|(a, p)| (*a, p.stage)) else {
@@ -5342,6 +5357,66 @@ impl Session {
     pub fn finished(&self) -> bool {
         let now = Instant::now();
         self.close_due(now).is_some_and(|t| now >= t)
+    }
+
+    /// Players in the match.
+    pub fn people(&self) -> usize {
+        self.peers.values().filter(|p| p.stage == Stage::Joined).count()
+    }
+
+    /// Whether people are playing a match that neither side has ended.
+    pub fn wanted(&self) -> bool {
+        self.people() > 0 && !self.backend_ending && !self.backend_told_ended()
+    }
+
+    /// Whether the session is about to close by itself.
+    pub fn leaving(&self) -> bool {
+        self.backend_ending || self.people() > 0 && self.backend_told_ended()
+    }
+
+    /// `test_players` (entrant ids) of a session's settings, in the match
+    /// from its start; gone after `test_leave_secs`, or never.
+    #[cfg(test)]
+    pub fn seat_for_test(&mut self, settings: &str) {
+        let v: serde_json::Value = serde_json::from_str(settings).unwrap_or_default();
+        let ids: Vec<Uuid> = serde_json::from_value(v["test_players"].clone()).unwrap_or_default();
+        let stay = Duration::from_secs(v["test_leave_secs"].as_u64().unwrap_or(3600));
+        for (i, id) in ids.into_iter().enumerate() {
+            let mut p = server_mute_tests::joined_peer(id);
+            p.last_seen = Instant::now() + stay - PEER_TIMEOUT;
+            self.peers.insert(SocketAddr::from(([127, 0, 0, 1], 9 + i as u16)), p);
+            self.ever_joined = true;
+        }
+    }
+
+    /// Who is here, by the ids the backend gave them.
+    pub fn entrants(&self) -> Vec<Uuid> {
+        self.peers.values().filter(|p| p.stage != Stage::Handshake).map(|p| p.entrant_id).collect()
+    }
+
+    /// The connection to the backend is gone. The match goes on; players it
+    /// was still to accept are let in.
+    pub fn backend_lost(&mut self) {
+        if !self.offline {
+            info!(lobby = %self.info.lobby, players = self.people(), "backend connection lost; the match goes on without it");
+        }
+        self.offline = true;
+        let waiting: Vec<SocketAddr> = self.peers.iter().filter(|(_, p)| p.stage == Stage::AwaitingAccept).map(|(a, _)| *a).collect();
+        for a in waiting {
+            self.assign_team(a);
+            self.send_join_sequence(a);
+        }
+    }
+
+    /// The backend has the match again. It does not know that it is locked.
+    pub fn backend_back(&mut self) {
+        self.offline = false;
+        if self.join_locked {
+            self.fleet_out.push(env(Em::LobbySessionEvent(pb::LobbySessionEventMessage {
+                lobby_session_id: self.info.lobby.to_string(),
+                code: pb::lobby_session_event_message::Code::Locked as i32,
+            })));
+        }
     }
 
     pub fn kick(&mut self, entrant: &str) {
@@ -11469,8 +11544,8 @@ mod arena_profile_tests {
 
     #[test]
     fn nakama_url_gets_the_save_loadout_feature() {
-        assert_eq!(crate::upstream::with_features_for_test("ws://h/ws?a=1"), "ws://h/ws?a=1&features=save_loadout,server_mute");
-        assert_eq!(crate::upstream::with_features_for_test("ws://h/ws"), "ws://h/ws?features=save_loadout,server_mute");
+        assert_eq!(crate::upstream::with_features_for_test("ws://h/ws?a=1"), "ws://h/ws?a=1&features=save_loadout,server_mute,resume_match");
+        assert_eq!(crate::upstream::with_features_for_test("ws://h/ws"), "ws://h/ws?features=save_loadout,server_mute,resume_match");
         assert_eq!(crate::upstream::with_features_for_test("ws://h/ws?features=x"), "ws://h/ws?features=x");
     }
 }
