@@ -22,7 +22,7 @@ Nothing else: the wire formats (packet crypto, the message codec, the name hashe
 ### Steps
 
 ```
-git clone <this repo> echo-rust-server
+git clone https://github.com/echo-vrce/Echo-RS.git echo-rust-server
 cd echo-rust-server
 cargo build --release
 ```
