@@ -1019,6 +1019,15 @@ fn round_secs() -> f32 {
 /// Private: the round_over count before the next round's walk.
 const ROUND_OVER_SECS: f32 = 10.0;
 
+/// A disc the server flies after its thrower's game went silent or left:
+/// what it needs to score should the disc go into a goal.
+struct FlownShot {
+    /// Who had it last, and the throw, as the tracker had them.
+    tracker: DiscTracker,
+    /// The player handle the disc was with.
+    handle: u32,
+}
+
 struct Arena {
     /// A public match's values with its own `game-balance` changes on top
     /// (`mp_arena_rules`, this server's scoring keys too); None: the
@@ -1062,6 +1071,8 @@ struct Arena {
     /// A parked disc still moving: the server simulates it (position m,
     /// velocity m/s; see `body`), and when it last stepped it.
     sim: Option<Body>,
+    /// Whose disc `sim` is (none once it is at rest or taken).
+    shot: Option<FlownShot>,
     /// How a parked disc is turned, and its spin.
     parked_turn: Option<([f32; 4], [f32; 3])>,
     sim_at: Instant,
@@ -1201,6 +1212,7 @@ impl Arena {
             parked: None,
             disc_heard: Instant::now(),
             sim: None,
+            shot: None,
             sim_at: Instant::now(),
             awards_due: false,
             stats_soon: 0,
@@ -1598,11 +1610,29 @@ impl Arena {
             _ => None,
         };
         self.sim_at = self.disc_heard;
+        let handle = if self.granted != u32::MAX { self.granted } else { self.disc_owner };
+        let tracker = std::mem::take(&mut self.tracker);
+        self.shot = self.sim.is_some().then_some(FlownShot { tracker, handle });
         self.server_disc = true;
         self.bump_resets();
         self.disc_owner = u32::MAX;
         self.holder_state = None;
-        self.tracker.reset();
+    }
+
+    /// The game's goal test (see goal.rs): the disc's move from `a` to `b`
+    /// (mm) against each goal's trigger box, counted on the move that starts
+    /// touching it. Which goal (0 blue's, 1 orange's), and where it went in.
+    fn enters_goal(&mut self, a: Option<(i32, i32, i32)>, b: (i32, i32, i32)) -> Option<(usize, [i32; 3])> {
+        let m = |(x, y, z): (i32, i32, i32)| [x, y, z].map(|v| v as f32 / 1000.0);
+        let mut entered = None;
+        for (i, g) in [&goal::BLUE_GOAL, &goal::ORANGE_GOAL].into_iter().enumerate() {
+            let hit = a.and_then(|a| g.hit(m(a), m(b)));
+            if !self.goal_touch[i] && entered.is_none() {
+                entered = hit.map(|h| (i, h.map(|c| (c * 1000.0).round() as i32)));
+            }
+            self.goal_touch[i] = hit.is_some();
+        }
+        entered
     }
 
     /// Move the reset count past every client's, so they snap to the
@@ -4784,19 +4814,7 @@ impl Session {
             return;
         }
         let prev = self.arena.last_disc.replace((x, y, depth));
-        // The game's goal test (see goal.rs): this move against each goal's
-        // trigger box, counted on the move that starts touching it.
-        let mut entered = None;
-        for (i, g) in [&goal::BLUE_GOAL, &goal::ORANGE_GOAL].into_iter().enumerate() {
-            let hit = prev.and_then(|(px, py, pd)| {
-                let m = |v: i32| v as f32 / 1000.0;
-                g.hit([m(px), m(py), m(pd)], [m(x), m(y), m(depth)])
-            });
-            if hit.is_some() && !self.arena.goal_touch[i] && entered.is_none() {
-                entered = hit.map(|h| (i, h.map(|c| (c * 1000.0).round() as i32)));
-            }
-            self.arena.goal_touch[i] = hit.is_some();
-        }
+        let entered = self.arena.enters_goal(prev, (x, y, depth));
         let now = self.now_us();
         // Client disc state word, second byte (native 2026-11-11): 2 in a
         // hand, 0 after a throw, 4 after a hit (a headbutt; from
@@ -4824,12 +4842,42 @@ impl Session {
             return;
         }
         let Some((goal_idx, hit)) = entered else { return };
+        self.score_goal(goal_idx, hit, owner, Some(owner_team), true);
+    }
+
+    /// The disc the server flies went into a goal: it counts as it would had
+    /// the thrower's game still been sending it. `d`: the disc state that
+    /// just went out.
+    fn score_flown_shot(&mut self, goal_idx: usize, hit: [i32; 3], d: &[u8]) {
+        let Some(FlownShot { tracker, handle }) = self.arena.shot.take() else { return };
+        let last = tracker.owner_and_team();
+        let (owner, team) = last.map_or((u16::MAX, None), |(s, t)| (s, Some(t)));
+        // Whoever has left (or taken their slot since) gets no credit.
+        let here = self.handle_present(handle) && handle & 0xffff == u32::from(owner);
+        self.arena.tracker = tracker;
+        self.arena.disc_owner = if here { handle } else { u32::MAX };
+        self.arena.holder_state = Some(d.to_vec());
+        self.score_goal(goal_idx, hit, owner, team, here);
+        if self.arena.frozen.is_none() {
+            // Not one that counts (an own goal, a 2-pointer turned off): it
+            // flies on.
+            self.arena.shot = Some(FlownShot { tracker: std::mem::take(&mut self.arena.tracker), handle });
+            self.arena.disc_owner = u32::MAX;
+            self.arena.holder_state = None;
+        }
+    }
+
+    /// The disc went into goal `goal_idx` at `hit` (mm), last with `owner`:
+    /// scored if this match's rules count it. `here`: the owner is still in
+    /// the match, to be credited.
+    fn score_goal(&mut self, goal_idx: usize, hit: [i32; 3], owner: u16, owner_team: Option<u8>, here: bool) {
+        let now = self.now_us();
         // Orange's goal (index 1) is where blue scores.
         let blue_scored = goal_idx == 1;
         // A bumper shot (thrown at an opponent who headbutts it into their
         // own goal) is the thrower's goal, not an own goal.
         let scoring_team = if blue_scored { TEAM_BLUE } else { TEAM_ORANGE };
-        let own_goal = (owner_team == TEAM_BLUE) != blue_scored && !self.arena.tracker.bumper(scoring_team);
+        let own_goal = owner_team.is_some_and(|t| (t == TEAM_BLUE) != blue_scored) && !self.arena.tracker.bumper(scoring_team);
         // Own goals: public matches follow mp_arena_rules (stock: never), private ones the RULES screen.
         let self_goals = if self.arena.private { self.arena.rules.self_goaling() } else { self.arena.public().self_goals };
         if own_goal && !self_goals {
@@ -4851,7 +4899,11 @@ impl Session {
             info!(slot = owner, distance_m = d, private = self.arena.private, "2-point goal with 2-pointers off: not counted, the disc goes on");
             return;
         }
-        let g = self.arena.tracker.goal(now, hit, if blue_scored { TEAM_BLUE } else { TEAM_ORANGE }, &scoring);
+        let mut g = self.arena.tracker.goal(now, hit, if blue_scored { TEAM_BLUE } else { TEAM_ORANGE }, &scoring);
+        if !here {
+            self.arena.tracker.credits.retain(|(s, _)| *s != owner);
+            g.scorer = g.scorer.filter(|s| *s != owner);
+        }
         self.apply_credits();
         let mut hat_trick = false;
         if g.goal_type != super::stats::GOAL_SELF {
@@ -6658,6 +6710,7 @@ impl Session {
         // Someone took it, or it went back to a spawn or into a goal.
         if !self.arena.server_disc || self.arena.frozen.is_some() || self.arena.parked.is_none() {
             self.arena.sim = None;
+            self.arena.shot = None;
         }
         if self.arena.server_disc {
             let mut d = captured().disc_physics;
@@ -6678,13 +6731,18 @@ impl Session {
             };
             d[24..28].copy_from_slice(&((hi << 4) | (self.arena.disc_resets & 0xf)).to_le_bytes());
             let mut sim_vel = None;
+            let mut entered = None;
             if let Some(mut b) = self.arena.sim {
                 let now = Instant::now();
                 let dt = if frozen { 0.0 } else { now.saturating_duration_since(self.arena.sim_at).as_secs_f32() };
                 self.arena.sim_at = now;
                 b.fly(super::walls::solid(self.info.level), super::body::disc(), dt);
                 let p = b.p;
-                self.arena.parked = Some(((p[0] * 1000.0).round() as i32, (p[1] * 1000.0).round() as i32, (p[2] * 1000.0).round() as i32));
+                let at = ((p[0] * 1000.0).round() as i32, (p[1] * 1000.0).round() as i32, (p[2] * 1000.0).round() as i32);
+                let before = self.arena.parked.replace(at);
+                if self.arena.phase == Phase::Playing && self.arena.goals_armed {
+                    entered = self.arena.enters_goal(before, at);
+                }
                 self.arena.parked_turn = Some((b.q, b.w));
                 self.arena.sim = (b.v != [0.0; 3]).then_some(b);
                 sim_vel = Some(b.v);
@@ -6726,6 +6784,9 @@ impl Session {
             }
             if self.tape.is_some() {
                 self.tape_disc = Some(d.to_vec());
+            }
+            if let Some((goal_idx, hit)) = entered {
+                self.score_flown_shot(goal_idx, hit, &d);
             }
         }
     }
@@ -11482,6 +11543,85 @@ mod server_mute_tests {
         assert!(s.arena.blue > 0);
         assert!(resets_ahead(s.arena.disc_resets, granted_count), "the goalie's client snaps to the pinned disc");
         assert!(s.arena.takeover.is_none());
+    }
+
+    /// A shot whose thrower's game goes before the disc is in: `gone` leaves
+    /// the match, else it only goes silent. The server flies the disc on, for
+    /// up to 2 s of its flight.
+    fn abandoned_shot(gone: bool, from: [i32; 3], v: [f32; 3]) -> (Session, SocketAddr) {
+        let (mut s, shooter, _) = shot_on_goal(40, 40);
+        let mut thrown = disc_state(0, from[2], 1_011_000);
+        let d: &mut [u8; 64] = (&mut thrown[..]).try_into().unwrap();
+        msg::write_disc_transform(d, from[0], from[1], from[2]);
+        msg::write_disc_velocity(d, v);
+        s.on_mailbox(shooter, PHYSICS, 7, &thrown);
+        assert!(s.arena.frozen.is_none(), "still in front of the goal");
+        if gone {
+            s.drop_peer(shooter, None);
+        } else {
+            s.arena.disc_heard = Instant::now() - DISC_SILENCE - Duration::from_millis(10);
+        }
+        for _ in 0..200 {
+            s.arena_rules();
+            if s.arena.frozen.is_some() {
+                break;
+            }
+            s.arena.sim_at = Instant::now() - Duration::from_millis(10);
+        }
+        (s, shooter)
+    }
+
+    /// The thrower's game goes silent, or they leave, with their shot on its
+    /// way in: the server flies the disc into the goal, and it counts there
+    /// as any goal does. It used to go in uncounted and drift about in the net
+    /// with play going on and no relaunch.
+    #[test]
+    fn a_shot_the_server_flies_in_scores() {
+        for gone in [false, true] {
+            let (s, _) = abandoned_shot(gone, [0, 0, 34_500], [0.0, 0.0, 12.0]);
+            assert!(s.arena.frozen.is_some(), "gone {gone}: no goal, the disc is at {:?}, still moving {}", s.arena.parked, s.arena.sim.is_some());
+            assert!((s.arena.frozen.unwrap().2 - 36_000).abs() <= 5, "pinned where it went in: {:?}", s.arena.frozen);
+            assert_eq!((s.arena.blue, s.arena.red), (2, 0), "gone {gone}");
+            assert_eq!(s.arena.phase, Phase::Goal);
+            assert!(s.arena.schedule.iter().any(|(_, a)| matches!(a, Act::LaunchFx(Some(_)))), "the relaunch is on its way");
+        }
+    }
+
+    /// A goal the server flew in is the thrower's while they are here (a
+    /// quiet game); one who left is not named, nor anyone in their slot.
+    #[test]
+    fn a_flown_goal_is_the_throwers_if_they_are_still_here() {
+        let (s, shooter) = abandoned_shot(false, [0, 0, 34_500], [0.0, 0.0, 12.0]);
+        assert_eq!(s.peers[&shooter].stats.get(Stat::Goals), 1);
+        let handle = s.arena.disc_owner;
+        assert_eq!(handle, 0, "slot 0, generation 0");
+        let (s, _) = abandoned_shot(true, [0, 0, 34_500], [0.0, 0.0, 12.0]);
+        assert_eq!(s.arena.disc_owner, u32::MAX);
+        assert!(s.peers.values().all(|p| p.stats.get(Stat::Goals) == 0));
+        assert!(s.arena.tracker.credits.is_empty());
+    }
+
+    /// The server's flight scores only what a game's own would: not into the
+    /// thrower's own goal (public), nor past the goal, nor once a player has
+    /// taken the disc.
+    #[test]
+    fn a_flown_disc_scores_only_what_counts() {
+        let (s, _) = abandoned_shot(false, [0, 0, -34_500], [0.0, 0.0, -12.0]);
+        assert_eq!((s.arena.frozen, s.arena.blue, s.arena.red), (None, 0, 0), "an own goal");
+        assert_eq!(s.arena.phase, Phase::Playing);
+        let (s, _) = abandoned_shot(false, [6_000, 0, 34_500], [0.0, 0.0, 12.0]);
+        assert_eq!((s.arena.frozen, s.arena.blue), (None, 0), "wide of it");
+        let (mut s, shooter, goalie) = shot_on_goal(40, 40);
+        let mut thrown = disc_state(0, 30_000, 1_011_000);
+        msg::write_disc_velocity((&mut thrown[..]).try_into().unwrap(), [0.0, 0.0, 12.0]);
+        s.on_mailbox(shooter, PHYSICS, 7, &thrown);
+        s.drop_peer(shooter, None);
+        s.arena_rules();
+        assert!(s.arena.shot.is_some() && s.arena.sim.is_some(), "the server flies it");
+        grab(&mut s, goalie, 1, 1, 1, u32::MAX, true);
+        assert_eq!(s.arena.granted, 1);
+        s.arena_rules();
+        assert!(s.arena.shot.is_none(), "the goalie's now");
     }
 
     /// The goalie's ping is the higher one: the save was made before the

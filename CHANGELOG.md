@@ -5,6 +5,14 @@ launcher share one version number.
 
 ## Unreleased
 
+### Fixed
+- Arena: a shot counts when its thrower's game goes quiet for a second, or
+  they leave, before the disc is in the goal. The server flies the disc on
+  itself then (since 0.6.3), but never checked that flight against the
+  goals: the disc went in with no score and no relaunch, and could lie in the
+  net while play went on. It now scores and relaunches as any goal does. The
+  thrower is credited if they are still in the match.
+
 ### Added
 - Game servers tell an Atlas (nakama) backend which version they run, for
   example "EchoRustServer 0.8.4", so a bug report can be matched to a build.

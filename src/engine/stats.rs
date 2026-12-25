@@ -377,6 +377,11 @@ impl DiscTracker {
             && self.flight.is_some_and(|f| f.hit)
     }
 
+    /// Who had the disc last, and their team.
+    pub fn owner_and_team(&self) -> Option<(u16, u8)> {
+        self.owner
+    }
+
     pub fn owner(&self) -> Option<u16> {
         self.owner.map(|(s, _)| s)
     }

@@ -883,7 +883,8 @@ The hand-off never worked: in every VM log case (2026-12-07/08) the client sent 
 disc, and a parked disc against a wall shook. It is gone. Now `Arena::park_disc` starts `disc_sim` from the
 holder's last state (position + velocity, record bits 164/176/188) and the server flies it: no drag,
 restitution 0.5, friction 0.24 (fitted to native netrec-20261120_004239_19372), bounces off `walls::of(level)`.
-A server-flown disc entering a goal does not score (no thrower).
+A server-flown disc entering a goal scores like any other since 2026-12-25 (`Arena::shot` keeps the thrower and
+their throw; `Session::score_flown_shot`). Before, it went in with no score and no relaunch, and could stay in the net.
 Lobby too: `props::Entry::release` starts the same physics for an object still moving when its owner leaves or
 goes silent (not the Fury); `walls::solid(LEVEL_SOCIAL)` = mpl_lobby_b2 + mpl_lobby_b_arena + mpl_lobby_b_combat.
 `walls::solid` is solid bodies only (flags 800ef0c4): native's disc bounced off those in 79/80 turns and flew
