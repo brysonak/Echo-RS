@@ -450,10 +450,16 @@ struct Peer {
     pose_prev: Option<Vec<u8>>,
     poses_logged: (u64, u64),
     /// This player's state frames waiting to go to the others, evenly
-    /// spaced (`pace_mailbox`): (when, the frame's messages). And when the
-    /// last one went.
-    paced: VecDeque<(Instant, Vec<DecodedMessage>)>,
+    /// spaced (`pace_mailbox`). And when the last one went.
+    paced: VecDeque<PacedFrame>,
     paced_last: Option<Instant>,
+    /// When their last pose arrived, and the last gaps between two (µs).
+    pose_in: Option<Instant>,
+    pose_gaps: VecDeque<u32>,
+    /// What their last pose had them doing ([`pose_act`]): the last that
+    /// arrived, and the last passed on.
+    act_in: Option<u128>,
+    act_out: Option<u128>,
     /// Frames that waited, and how long in all (ms), since the last link line.
     paced_n: u64,
     paced_ms: u64,
@@ -544,6 +550,40 @@ const CLUMP_FRACTION: f32 = 0.3;
 /// Frames held longer than this are let go at once (the player has stalled
 /// so long that catching up beats being behind).
 const PACE_MAX: Duration = Duration::from_millis(100);
+/// Where a `PLAYER_STATE` has its 28 flags, then the player each hand holds
+/// on to (`[slot u16][generation u16]`, ff for none; EchoDecomp's
+/// `PlayerState`), and the flags that are an act: stunned (0), invulnerable
+/// (3), either hand attached (5, 6), grabbing (7), blocking with the head or
+/// a hand (12-14).
+const ACT_AT: usize = 260;
+const ACT_FLAGS: u128 = 0b0111_0000_1110_1001;
+const ACT_HOLDS: u128 = (u64::MAX as u128) << 28;
+
+/// What a pose has the player doing to others: blocking, stunned, hands on
+/// something or someone. A change goes to everyone at once: a block a moment
+/// late is a stun, and a pull on someone a moment late does nothing. In the
+/// recordings it changes 1-2 times a second a player.
+fn pose_act(d: &[u8]) -> Option<u128> {
+    if d.len() != 64 {
+        return None;
+    }
+    let bits = u128::from_le_bytes(d[ACT_AT / 8..ACT_AT / 8 + 16].try_into().expect("16")) >> (ACT_AT % 8);
+    Some(bits & (ACT_FLAGS | ACT_HOLDS))
+}
+
+/// Gaps between a player's poses kept for their usual one, and how many it
+/// takes to know it.
+const POSE_GAPS: usize = 32;
+const POSE_GAPS_MIN: usize = 8;
+
+/// One of a player's packets held by `pace_mailbox`.
+struct PacedFrame {
+    /// When it goes on, and when it came.
+    at: Instant,
+    came: Instant,
+    msgs: Vec<DecodedMessage>,
+}
+
 /// Percent of a player's poses that repeat the one before, from `same`
 /// of `all`.
 fn same_pct(same: u64, all: u64) -> f32 {
@@ -733,6 +773,10 @@ impl Peer {
             poses_logged: (0, 0),
             paced: VecDeque::new(),
             paced_last: None,
+            pose_in: None,
+            pose_gaps: VecDeque::new(),
+            act_in: None,
+            act_out: None,
             paced_n: 0,
             paced_ms: 0,
             cstats: CombatStats::default(),
@@ -2938,49 +2982,74 @@ impl Session {
         for m in rx.reliable {
             self.on_message(from, m, true);
         }
-        self.pace_mailbox(from, rx.mailbox);
+        self.pace_mailbox(from, rx.mailbox, Instant::now());
     }
 
-    /// One state frame from a player: handled now, or, if it came sooner
-    /// after the last than `PACE_FRACTION` of their usual frame gap (a
-    /// clump after a stall), held until then (`release_paced`). Everything
-    /// the server does with a player's states, relaying them included,
-    /// then sees them in order and evenly spaced.
-    fn pace_mailbox(&mut self, from: SocketAddr, msgs: Vec<DecodedMessage>) {
+    /// One state packet from a player: handled now, or, if its pose came
+    /// sooner after the last than `CLUMP_FRACTION` of their usual pose gap (a
+    /// clump after a stall), held until `PACE_FRACTION` of it
+    /// (`release_paced`). Everything the server does with a player's states,
+    /// relaying them included, then sees them in order and evenly spaced.
+    ///
+    /// Only poses are timed. A game sends two packets a frame: its ping
+    /// echoes, then 1-3 ms later its body and pose (every client recording).
+    /// Timed by packet, the second was taken for a clump each frame, and at
+    /// two holds a frame the wait grew to `PACE_MAX`, went back to nothing
+    /// and grew again: punches, blocks and movement up to 0.1 s late for
+    /// everyone else, the steadier the connection the worse.
+    fn pace_mailbox(&mut self, from: SocketAddr, msgs: Vec<DecodedMessage>, now: Instant) {
         if msgs.is_empty() {
             return;
         }
-        let now = Instant::now();
         let Some(p) = self.peers.get_mut(&from) else { return };
-        let gap = p.t.client_frame_us();
-        if p.stage != Stage::Joined || gap == 0 {
-            for m in msgs {
-                self.on_message(from, m, false);
+        let pose = msgs.iter().any(|m| m.type_ == PLAYER_STATE);
+        if pose && let Some(prev) = p.pose_in.replace(now) {
+            if p.pose_gaps.len() >= POSE_GAPS {
+                p.pose_gaps.pop_front();
             }
-            return;
+            p.pose_gaps.push_back(now.saturating_duration_since(prev).as_micros().min(u128::from(u32::MAX)) as u32);
         }
-        let step = Duration::from_micros((gap as f32 * PACE_FRACTION) as u64);
-        let clump = Duration::from_micros((gap as f32 * CLUMP_FRACTION) as u64);
-        let steady = p.paced.is_empty() && p.paced_last.is_none_or(|t| now.saturating_duration_since(t) >= clump);
-        let after = p.paced.back().map(|(t, _)| *t).or(p.paced_last);
-        let at = if steady { now } else { after.map_or(now, |t| (t + step).max(now)) };
+        // A new act (a block, a pull) waits for nothing, clump or not.
+        let act = msgs.iter().filter(|m| m.type_ == PLAYER_STATE).find_map(|m| pose_act(&m.data));
+        let acted = act.is_some_and(|a| p.act_in.replace(a).is_some_and(|b| b != a));
+        if acted {
+            for f in &mut p.paced {
+                f.at = now;
+            }
+            self.release_paced(now);
+        }
+        let Some(p) = self.peers.get_mut(&from) else { return };
+        let at = if p.stage != Stage::Joined || acted {
+            now
+        } else if !pose {
+            // With whatever it came behind, so nothing overtakes.
+            p.paced.back().map_or(now, |f| f.at.max(now))
+        } else if p.pose_gaps.len() < POSE_GAPS_MIN {
+            now
+        } else {
+            let mut g: Vec<u32> = p.pose_gaps.iter().copied().collect();
+            g.sort_unstable();
+            let gap = Duration::from_micros(u64::from(g[g.len() / 2]));
+            let steady = p.paced.is_empty() && p.paced_last.is_none_or(|t| now.saturating_duration_since(t) >= gap.mul_f32(CLUMP_FRACTION));
+            let after = p.paced.back().map(|f| f.at).or(p.paced_last);
+            if steady { now } else { after.map_or(now, |t| (t + gap.mul_f32(PACE_FRACTION)).max(now)) }
+        };
         if at <= now && p.paced.is_empty() {
-            p.paced_last = Some(now);
+            if pose {
+                p.paced_last = Some(now);
+            }
             for m in msgs {
                 self.on_message(from, m, false);
             }
             return;
         }
-        p.paced.push_back((at, msgs));
+        p.paced.push_back(PacedFrame { at, came: now, msgs });
         if at - now > PACE_MAX {
             // Too far behind: everything waiting goes now, in order.
-            let all: Vec<_> = p.paced.drain(..).collect();
-            p.paced_last = Some(now);
-            for (_, msgs) in all {
-                for m in msgs {
-                    self.on_message(from, m, false);
-                }
+            for f in &mut p.paced {
+                f.at = now;
             }
+            self.release_paced(now);
         }
     }
 
@@ -2988,12 +3057,12 @@ impl Session {
     fn release_paced(&mut self, now: Instant) {
         let mut due = Vec::new();
         for (a, p) in self.peers.iter_mut() {
-            while p.paced.front().is_some_and(|(t, _)| *t <= now) {
-                let (t, msgs) = p.paced.pop_front().expect("front");
-                p.paced_last = Some(t);
+            while p.paced.front().is_some_and(|f| f.at <= now) {
+                let f = p.paced.pop_front().expect("front");
+                p.paced_last = Some(f.at);
                 p.paced_n += 1;
-                p.paced_ms += now.saturating_duration_since(t).as_millis() as u64;
-                due.push((*a, msgs));
+                p.paced_ms += now.saturating_duration_since(f.came).as_millis() as u64;
+                due.push((*a, f.msgs));
             }
         }
         for (from, msgs) in due {
@@ -3708,8 +3777,14 @@ impl Session {
                         // disc state up to a frame late (4 ms on average at
                         // 120 Hz). In a hand (state byte 2) it stays with the
                         // frame, beside the holder's own state.
+                        // Just caught, saved or taken: at once too.
                         if f[25] & 0xf == 2 {
+                            let same = |e: &DiscEcho| e.from == from && e.state[24] & 0xf == f[24] & 0xf && e.state[25] & 0xf == 2;
+                            let caught = !self.arena.disc_echo.as_ref().is_some_and(same);
                             self.relay_mailbox(from, ty, key, &f);
+                            if caught {
+                                self.relay_now();
+                            }
                             self.note_held_disc(from, key, &f);
                             self.arena.flight_fill = None;
                         } else {
@@ -3763,6 +3838,25 @@ impl Session {
             return;
         }
         self.relay_mailbox(from, ty, key, d);
+        if ty == PLAYER_STATE
+            && let Some(act) = pose_act(d)
+            && let Some(p) = self.peers.get_mut(&from)
+            && p.act_out.replace(act).is_some_and(|a| a != act)
+        {
+            self.relay_now();
+        }
+    }
+
+    /// The relayed state waiting for anyone goes out now, not with the next
+    /// server frame.
+    fn relay_now(&mut self) {
+        let now = Instant::now();
+        let mut pkts = Vec::new();
+        for (a, p) in self.peers.iter_mut().filter(|(_, p)| p.t.relay_waiting()) {
+            p.t.flush_relayed(&mut pkts);
+            p.relay_sent_at = Some(now);
+            self.udp_out.extend(pkts.drain(..).map(|d| (*a, d)));
+        }
     }
 
     /// Whether team-only voice is on for this match right now: public
@@ -5544,7 +5638,7 @@ impl Session {
     /// map switch and the replication wait after it, loadout saves, the
     /// spectators-only grace and a finished match's end.
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        let peers = self.peers.values().flat_map(|p| [p.t.next_resend_at(), p.loadout_save_at, p.next_resave_at(), p.paced.front().map(|(t, _)| *t)]).flatten().min();
+        let peers = self.peers.values().flat_map(|p| [p.t.next_resend_at(), p.loadout_save_at, p.next_resave_at(), p.paced.front().map(|f| f.at)]).flatten().min();
         let times = [
             peers,
             self.relay_flush_at,
@@ -5811,7 +5905,7 @@ impl Session {
         // Mailbox frames held for a reordered one that never came.
         let held: Vec<(SocketAddr, Vec<_>)> = self.peers.iter_mut().map(|(a, p)| (*a, p.t.release_held())).filter(|(_, m)| !m.is_empty()).collect();
         for (from, msgs) in held {
-            self.pace_mailbox(from, msgs);
+            self.pace_mailbox(from, msgs, Instant::now());
         }
         self.release_paced(Instant::now());
         self.frame += 1;
@@ -5948,7 +6042,7 @@ impl Session {
                                 "link: poor (last 30 s)"
                             );
                         }
-                        (p.paced_n, p.paced_ms) = (0, 0);
+                        let (held, held_ms) = (std::mem::take(&mut p.paced_n), std::mem::take(&mut p.paced_ms));
                         let l = p.t.stats;
                         // Packets this player got per second, and how long
                         // others' state waited here before going to them.
@@ -5968,6 +6062,8 @@ impl Session {
                             relays = w.relay_samples,
                             early = std::mem::take(&mut p.relay_early),
                             paced = std::mem::take(&mut p.relay_paced),
+                            state_held = held,
+                            state_held_avg_ms = held_ms / held.max(1),
                             "link"
                         );
                     }
@@ -11370,45 +11466,142 @@ mod server_mute_tests {
 
     /// A held disc filled while the holder's pose still comes in stays where
     /// it sat in their hand, wherever the hand has moved.
+    /// A pose packet of one byte, for the pacing tests.
+    fn pose_packet(b: u8) -> Vec<DecodedMessage> {
+        vec![DecodedMessage { size_bytes: 1, type_: PLAYER_STATE, mailbox: 7, data: vec![b] }]
+    }
+
     /// A clump of state frames from one player goes on spaced at
     /// `PACE_FRACTION` of their usual frame gap, in order; a steady one is
     /// never held.
     #[test]
     fn a_clump_of_state_frames_goes_out_spaced() {
         let (mut s, a) = smooth_arena();
-        s.peers.get_mut(&a[0]).unwrap().t.set_frame_gap_for_test(10_000);
-        let m = |b: u8| vec![DecodedMessage { size_bytes: 1, type_: 0x1234, mailbox: 7, data: vec![b] }];
-        s.pace_mailbox(a[0], m(1));
-        s.pace_mailbox(a[0], m(2));
-        s.pace_mailbox(a[0], m(3));
+        let ms = Duration::from_millis;
+        s.peers.get_mut(&a[0]).unwrap().pose_gaps = [10_000; POSE_GAPS].into();
+        let first = Instant::now();
+        s.pace_mailbox(a[0], pose_packet(1), first);
+        s.pace_mailbox(a[0], pose_packet(2), first);
+        s.pace_mailbox(a[0], pose_packet(3), first);
+        let near = |t: Instant, want: u64| (t - first).abs_diff(ms(want)) < Duration::from_micros(10);
         let p = &s.peers[&a[0]];
         assert_eq!(p.paced.len(), 2, "the first went at once, two wait");
-        let first = p.paced_last.unwrap();
-        assert_eq!(p.paced[0].0 - first, Duration::from_millis(8));
-        assert_eq!(p.paced[1].0 - first, Duration::from_millis(16));
-        assert_eq!(s.next_deadline(first).unwrap(), first + Duration::from_millis(8));
-        s.release_paced(first + Duration::from_millis(9));
-        assert_eq!(s.peers[&a[0]].paced.len(), 1);
-        s.release_paced(first + Duration::from_millis(17));
+        assert!(near(p.paced[0].at, 8) && near(p.paced[1].at, 16));
+        assert!(near(s.next_deadline(first).unwrap(), 8));
+        // A ping echo behind them keeps its place, and adds no wait.
+        let echo = vec![DecodedMessage { size_bytes: 1, type_: CLIENT_PING_RESPONSE, mailbox: 7, data: vec![0] }];
+        s.pace_mailbox(a[0], echo, first);
+        assert_eq!(s.peers[&a[0]].paced[2].at, s.peers[&a[0]].paced[1].at);
+        s.release_paced(first + ms(9));
+        assert_eq!(s.peers[&a[0]].paced.len(), 2);
+        s.release_paced(first + ms(17));
         assert!(s.peers[&a[0]].paced.is_empty());
         // Steady: 4 ms after the last went (over 30% of the gap, under 80%),
         // nothing waits.
-        s.peers.get_mut(&a[0]).unwrap().paced_last = Some(Instant::now() - Duration::from_millis(4));
-        s.pace_mailbox(a[0], m(4));
+        s.pace_mailbox(a[0], pose_packet(4), first + ms(21));
         assert!(s.peers[&a[0]].paced.is_empty());
+    }
+
+    /// A block, a pull on someone and their end each go to everyone the
+    /// moment they arrive, also from the middle of a clump; the same pose
+    /// again waits for the server frame.
+    #[test]
+    fn blocks_and_pulls_go_out_at_once() {
+        let (mut s, a) = smooth_arena();
+        s.peers.get_mut(&a[0]).unwrap().pose_gaps = [10_000; POSE_GAPS].into();
+        let pose = |flags: u32, holds: u16| {
+            let mut d = [0u8; 64];
+            let v = (u128::from(flags) | u128::from(holds) << 28 | 0xffff_ffffu128 << 60) << (ACT_AT % 8);
+            d[ACT_AT / 8..ACT_AT / 8 + 16].copy_from_slice(&v.to_le_bytes());
+            vec![DecodedMessage { size_bytes: 64, type_: PLAYER_STATE, mailbox: 7, data: d.to_vec() }]
+        };
+        let others = s.peers.iter().filter(|(x, p)| **x != a[0] && p.stage == Stage::Joined && p.spawned()).count();
+        assert!(others > 0);
+        let now = Instant::now();
+        s.pace_mailbox(a[0], pose(0, 0xffff), now);
+        s.flush();
+        // Head block on, off, a hand on player 1, on player 2, off again: all
+        // in one clump, with nothing in between.
+        for (flags, holds) in [(1 << 12, 0xffff), (0, 0xffff), (0, 1), (0, 2), (0, 0xffff)] {
+            s.pace_mailbox(a[0], pose(flags, holds), now);
+            s.udp_out.clear();
+            s.pace_mailbox(a[0], pose(flags, holds), now);
+            assert!(s.udp_out.is_empty(), "nothing new: not sent by itself");
+            assert_eq!(s.peers[&a[0]].paced.len(), 1, "and paced");
+            let next = pose(flags ^ 1 << 13, holds);
+            s.pace_mailbox(a[0], next, now);
+            assert!(s.peers[&a[0]].paced.is_empty(), "what waited went first");
+            let mut to: Vec<SocketAddr> = s.udp_out.iter().map(|(x, _)| *x).collect();
+            to.sort();
+            to.dedup();
+            assert_eq!(to.len(), others, "everyone has it now");
+        }
+    }
+
+    /// The first state of a disc just caught (a save, a steal) goes to
+    /// everyone at once; those after it go with the server frame.
+    #[test]
+    fn a_catch_goes_out_at_once() {
+        let (mut s, a) = smooth_arena();
+        let mut held = disc_state(0, 0, 1000);
+        held[25] = 2;
+        s.udp_out.clear();
+        s.on_mailbox(a[0], PHYSICS, 1, &held);
+        assert_eq!(s.udp_out.len(), 2, "both others have the catch");
+        s.on_mailbox(a[0], PHYSICS, 1, &held);
+        assert_eq!(s.udp_out.len(), 2, "still held: with the frame");
+        s.arena.disc_resets += 1;
+        s.on_mailbox(a[0], PHYSICS, 1, &held);
+        assert_eq!(s.udp_out.len(), 4, "taken again: at once");
+    }
+
+    /// Triggers, thumbs and movement flags are not acts.
+    #[test]
+    fn only_acts_count_as_acts() {
+        let with = |bit: usize| {
+            let mut d = [0u8; 64];
+            d[(ACT_AT + bit) / 8] |= 1 << ((ACT_AT + bit) % 8);
+            pose_act(&d).expect("64 bytes") != 0
+        };
+        let acts: Vec<usize> = (0..100).filter(|b| with(*b)).collect();
+        assert_eq!(acts, [0, 3, 5, 6, 7, 12, 13, 14].into_iter().chain(28..92).collect::<Vec<_>>());
+        assert!(pose_act(&[0; 48]).is_none());
     }
 
     /// Frames held past `PACE_MAX` all go at once, in order.
     #[test]
     fn paced_frames_far_behind_go_at_once() {
         let (mut s, a) = smooth_arena();
-        s.peers.get_mut(&a[0]).unwrap().t.set_frame_gap_for_test(10_000);
-        let m = |b: u8| vec![DecodedMessage { size_bytes: 1, type_: 0x1234, mailbox: 7, data: vec![b] }];
+        s.peers.get_mut(&a[0]).unwrap().pose_gaps = [10_000; POSE_GAPS].into();
+        let now = Instant::now();
         for b in 0..14 {
-            s.pace_mailbox(a[0], m(b));
+            s.pace_mailbox(a[0], pose_packet(b), now);
         }
-        assert!(s.peers[&a[0]].paced.len() <= 13);
-        assert!(s.peers[&a[0]].paced.back().is_none_or(|(t, _)| *t - Instant::now() <= PACE_MAX));
+        let p = &s.peers[&a[0]];
+        assert!(p.paced.len() <= 13);
+        assert!(p.paced.back().is_none_or(|f| f.at - now <= PACE_MAX));
+    }
+
+    /// A game's two packets a frame (ping echo, then body and pose 1.5 ms
+    /// later, as recorded) are not a clump: nothing of a steady player waits,
+    /// at any headset or desktop frame rate. Blocks and punches showed up to
+    /// 0.1 s late for everyone else.
+    #[test]
+    fn a_games_two_packets_a_frame_are_never_held() {
+        for frame_us in [8_333u64, 11_111, 13_889, 16_667, 22_222] {
+            let (mut s, a) = smooth_arena();
+            let t0 = Instant::now();
+            for f in 0..300u64 {
+                let at = t0 + Duration::from_micros(f * frame_us);
+                let echo = vec![DecodedMessage { size_bytes: 1, type_: CLIENT_PING_RESPONSE, mailbox: 7, data: vec![0] }];
+                for (now, msgs) in [(at, echo), (at + Duration::from_micros(1_500), pose_packet(f as u8))] {
+                    s.release_paced(now);
+                    s.pace_mailbox(a[0], msgs, now);
+                    assert!(s.peers[&a[0]].paced.is_empty(), "held at frame {f}, {frame_us} us a frame");
+                }
+            }
+            assert_eq!(s.peers[&a[0]].pose_gaps.len(), POSE_GAPS);
+        }
     }
 
     /// A player whose game sends the same pose again (its own frame

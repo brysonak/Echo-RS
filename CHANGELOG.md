@@ -25,6 +25,22 @@ launcher share one version number.
   longer stay wedged there. One the server cannot push out goes back to the
   last place where all of it was outside the walls; until now only its centre
   was looked at. The christmas decorations have many such places.
+- Blocks, punches and movement no longer reach the other players late. Since
+  0.6.7 the server holds a player's state when it comes in a clump, but a game
+  sends two packets every frame (ping echo, then body and hands 1-3 ms later),
+  and the second was taken for a clump. The wait grew to 0.1 s, dropped to
+  nothing and grew again; worst for games at 60 frames a second or fewer and
+  for the steadiest connections. Only the packets with the player's pose are
+  timed now, so a steady player is never held. The stun message itself was
+  never held.
+- A block, a stun taking hold, a hand on or off another player (pulls and
+  regrabs) and a catch, save or steal go to everyone the moment they arrive,
+  also in the middle of a lag clump. They waited for the next server frame, up
+  to 8 ms at 120 Hz. Stun messages, grab answers and a thrown disc already
+  went at once.
+- Logging: the 30 s "link" debug line shows how many of a player's packets
+  were held and for how long (`state_held`, `state_held_avg_ms`), and
+  `paced_avg_ms` is now the time held. It showed how late they were let go.
 
 ### Added
 - Game servers tell an Atlas (nakama) backend which version they run, for
