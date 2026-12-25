@@ -6090,6 +6090,7 @@ impl Session {
             // Stepped by the time their states are stamped with, not by when
             // this frame came round: else the places don't fit the stamps.
             let at = wire_instant(now_us);
+            self.set_props_room();
             self.props.step(at);
             self.props.expire(Instant::now());
             if let Some(x) = self.xmas_props.as_mut() {
@@ -6105,6 +6106,18 @@ impl Session {
         self.relay_flush_at = None;
         self.last_frame_at = Some(Instant::now());
         self.flush();
+    }
+
+    /// The objects stock and christmas players share fly off the christmas
+    /// lobby's surfaces while everyone here is in it, else the stock lobby's.
+    fn set_props_room(&mut self) {
+        if self.xmas_props.is_none() {
+            return;
+        }
+        let mut here = self.peers.values().filter(|p| p.stage == Stage::Joined && p.season_known()).peekable();
+        if here.peek().is_some() {
+            self.props.set_room(here.all(|p| p.xmas));
+        }
     }
 
     /// The objects the server took back from a player: nobody's in the touch
@@ -10024,6 +10037,21 @@ mod server_mute_tests {
             assert!(told(&s, 1) && (late == 0 || told(&s, 0)));
             assert!(!told(&s, 2) && !told(&s, 3), "not in the stock lobby");
         }
+        // The shared objects are in the christmas lobby only once everyone is.
+        let room = |s: &mut Session, stock: &[usize]| {
+            for (i, at) in a.iter().enumerate() {
+                s.peers.get_mut(at).unwrap().xmas = !stock.contains(&i);
+            }
+            s.set_props_room();
+            s.props.in_christmas_room()
+        };
+        assert!(!room(&mut s, &[2, 3]) && !room(&mut s, &[3]));
+        assert!(room(&mut s, &[]));
+        // One still loading, whose lobby is not known yet, changes nothing.
+        s.peers.get_mut(&a[3]).unwrap().joined_at = Some(Instant::now());
+        assert!(room(&mut s, &[3]));
+        s.peers.get_mut(&a[3]).unwrap().joined_at = Some(Instant::now() - Duration::from_secs(600));
+        assert!(!room(&mut s, &[2, 3]), "stock players keep the stock surfaces");
         // The scripts' events: the christmas players only.
         s.xmas_props.as_mut().unwrap().step(Instant::now() + Duration::from_secs(60)); // the train's whistle
         s.lobby_goal();

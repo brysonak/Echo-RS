@@ -308,6 +308,20 @@ mod tests {
         assert!(of(0).is_none());
     }
 
+    /// The christmas lobby is the map's whole main room and both stock wings.
+    #[test]
+    fn the_christmas_lobby_has_its_room_and_the_wings() {
+        let (w, stock) = (christmas(), of(super::super::msg::LEVEL_SOCIAL).expect("lobby"));
+        assert_eq!(w.triangles(), 369_379);
+        for (k, (lo, hi)) in [(-59.78, 78.75), (-9.74, 12.54), (-79.61, 22.61)].into_iter().enumerate() {
+            assert!((w.lo[k] - lo).abs() < 0.01 && (w.hi[k] - hi).abs() < 0.01, "axis {k}: {} to {}", w.lo[k], w.hi[k]);
+        }
+        // The wings (beyond the main room) are the stock lobby's.
+        let wing = |w: &Walls| w.tris.iter().filter(|t| t.iter().all(|v| v[0] < -34.0 || v[0] > 35.0 || v[2] < -39.0)).filter(|t| t.iter().all(|v| v[2] < 23.0)).count();
+        assert_eq!(wing(w), wing(stock));
+        assert!(wing(w) > 20_000);
+    }
+
     #[test]
     fn a_triangle_between_blocks_and_one_behind_does_not() {
         let tri = [[0.0, -1.0, -1.0], [0.0, 1.0, -1.0], [0.0, 0.0, 2.0]];
@@ -373,14 +387,14 @@ mod tests {
 #[cfg(test)]
 mod orientation_probe {
     /// Real players' paths (a NetRecorder `msgs.csv`, `PROBE_CSV`) against
-    /// `PROBE_LEVEL`'s walls as they are, mirrored and turned: the right
+    /// `PROBE_LEVEL`'s walls (`xmas`: the christmas lobby's) as they are, mirrored and turned: the right
     /// orientation is the one the paths almost never cross.
     #[test]
     #[ignore]
     fn paths_against_turned_walls() {
         let csv = std::fs::read_to_string(std::env::var("PROBE_CSV").expect("PROBE_CSV")).expect("csv");
-        let level = u64::from_str_radix(std::env::var("PROBE_LEVEL").expect("PROBE_LEVEL").trim_start_matches("0x"), 16).expect("level");
-        let w = super::of(level).expect("walls");
+        let level = std::env::var("PROBE_LEVEL").expect("PROBE_LEVEL");
+        let w = if level == "xmas" { super::christmas() } else { super::of(u64::from_str_radix(level.trim_start_matches("0x"), 16).expect("level")).expect("walls") };
         let field = |d: &[u8], bit: usize| {
             let mut v = 0u32;
             for k in 0..19 {
@@ -423,7 +437,7 @@ mod orientation_probe {
         ];
         for (name, f) in turns {
             let n = segs.iter().filter(|(a, b)| w.blocked(f(*a), f(*b), 0.0)).count();
-            println!("{level:016x} {name:9} {n:6} of {} moves through a wall", segs.len());
+            println!("{level:>16} {name:9} {n:6} of {} moves through a wall", segs.len());
         }
     }
 }

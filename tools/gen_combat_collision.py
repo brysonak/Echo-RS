@@ -1,7 +1,12 @@
 """Each Combat map's solid level collision, for the server's line-of-sight test
 (a DETONATOR's blast stops at walls, as native's does).
 
-    python -I tools/gen_combat_collision.py <echo _data/5932408047/rad15/win10>
+    python tools/gen_combat_collision.py <echo _data/5932408047/rad15/win10> [<christmas map>] [--check]
+
+With a christmas map (its `.kfclvl`, or the `overlay/pkg/rad15/win10` folder
+of one unzipped) only the christmas lobby is written, else every other map.
+`--check` writes nothing: it says whether the files in the repo are what
+these packages give, and exits with 1 if not.
 
 A level's collision is its `CPhysicsResource` (type 0xB7D338793FA37832, named
 by the level): `CPhData` = 36-byte header (body count u32 at 32), then each
@@ -23,9 +28,12 @@ space, centimetres) and the triangles (3 x u16 vertex indices each).
 import math
 import struct
 import sys
+import tempfile
+import zipfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "echoquest-combat" / "tools"))
+# Beside this repo, or beside the one this is a worktree of.
+sys.path[:0] = [str(p / "echoquest-combat" / "tools") for p in Path(__file__).resolve().parents[2:] if (p / "echoquest-combat" / "tools").is_dir()]
 import echopkg  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,10 +71,10 @@ LEVELS = {
     # off it; blasts in its combat room stop at it): solid only.
     "lobby": ["mpl_lobby_b2", "mpl_lobby_b_arena", "mpl_lobby_b_combat"],
 }
-# The christmas lobby's main room, from its map package (argument 2: the
-# `overlay/pkg/rad15/win10` folder of mpl_lobby_b2.kfclvl, unzipped); it is
-# named by its alias there. The wings are the stock lobby's.
+# The christmas lobby's main room, from its map package; it is named by its
+# alias there. The wings are the stock lobby's.
 XMAS_ROOM = 0x41AED057D16A1544
+XMAS_PACKAGE = "d09afd15b1c75c04"
 ALL_BODIES = {"arena"}
 # Written without the combat_ prefix.
 PLAIN = {"arena", "arena_solid", "lobby", "lobby_xmas"}
@@ -112,20 +120,34 @@ def bodies(d: bytes):
         off = scalar + SCALAR + 80
 
 
+def level_of(path: Path, level: int) -> bytes | None:
+    """`level`'s collision from a map package: a `.kfclvl` or its unzipped folder."""
+    if path.is_dir():
+        return echopkg.Manifest(path, XMAS_PACKAGE).get(CPHYS, level)
+    with zipfile.ZipFile(path) as z, tempfile.TemporaryDirectory() as t:
+        inside = "overlay/pkg/rad15/win10/"
+        for name in (f"manifests/{XMAS_PACKAGE}", f"packages/{XMAS_PACKAGE}_0"):
+            z.extract(inside + name, t)
+        return echopkg.Manifest(Path(t) / inside, XMAS_PACKAGE).get(CPHYS, level)
+
+
 def main() -> None:
-    m = echopkg.Manifest(Path(sys.argv[1]), "48037dc70b0ecab2")
+    args = [a for a in sys.argv[1:] if a != "--check"]
+    check, stale = len(args) < len(sys.argv) - 1, []
+    m = echopkg.Manifest(Path(args[0]), "48037dc70b0ecab2")
     levels_of = dict(LEVELS)
-    if len(sys.argv) > 2:
-        xmas = echopkg.Manifest(Path(sys.argv[2]), "d09afd15b1c75c04")
+    if len(args) > 1:
+        room = level_of(Path(args[1]), XMAS_ROOM)
         levels_of = {"lobby_xmas": [XMAS_ROOM] + LEVELS["lobby"][1:]}
     for name, levels in levels_of.items():
         out = []
         tri_total = 0
         lo, hi = [1e9] * 3, [-1e9] * 3
         for level in levels:
-            d = xmas.get(CPHYS, level) if level == XMAS_ROOM else m.get(CPHYS, echopkg.sym(level))
+            d = room if level == XMAS_ROOM else m.get(CPHYS, echopkg.sym(level))
             if not d:
-                continue
+                # A file without one of its rooms is worse than none.
+                sys.exit(f"{name}: no collision for {level} in these packages")
             for flags, q, pos, scale, verts, tris in bodies(d):
                 kept = flags & SOLID == SOLID or name in ALL_BODIES
                 print(f"  {level}: flags {flags:08x} verts {len(verts)} tris {len(tris)}{'' if kept else ' (skipped)'}")
@@ -147,8 +169,17 @@ def main() -> None:
                 out.append(b)
                 tri_total += len(tris)
         blob = struct.pack("<I", len(out)) + b"".join(out)
-        (DATA / (f"{name}_collision.bin" if name in PLAIN else f"combat_{name}_collision.bin")).write_bytes(blob)
+        file = DATA / (f"{name}_collision.bin" if name in PLAIN else f"combat_{name}_collision.bin")
         print(name, tri_total, "triangles", len(blob), "bytes", "bounds", [round(v, 1) for v in lo], [round(v, 1) for v in hi])
+        if not check:
+            file.write_bytes(blob)
+        elif file.read_bytes() == blob:
+            print(name, "is up to date")
+        else:
+            stale.append(name)
+    if stale:
+        sys.exit(f"not what these packages give: {', '.join(stale)}")
+
 
 if __name__ == "__main__":
     main()

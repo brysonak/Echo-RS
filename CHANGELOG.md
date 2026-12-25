@@ -12,12 +12,30 @@ launcher share one version number.
   goals: the disc went in with no score and no relaunch, and could lie in the
   net while play went on. It now scores and relaunches as any goal does. The
   thrower is credited if they are still in the match.
+- Christmas lobby: the disc in the main room, which stock and christmas
+  players share, no longer flies into the christmas room's walls and
+  decorations and sticks there. The server moved it by the stock lobby's
+  surfaces, also with only christmas players in the lobby. It now goes by the
+  christmas ones while every player there has the christmas lobby. As soon as a
+  stock player is in it, the disc goes by the stock ones again; if it is inside
+  something christmas-only when the last stock player leaves, it comes back out
+  on the side it went in from. The christmas lobby's own props already had its
+  surfaces (0.7.9), which match the current map file.
+- Lobby objects let go of in a narrow place (between branches, in a gap) no
+  longer stay wedged there. One the server cannot push out goes back to the
+  last place where all of it was outside the walls; until now only its centre
+  was looked at. The christmas decorations have many such places.
 
 ### Added
 - Game servers tell an Atlas (nakama) backend which version they run, for
   example "EchoRustServer 0.8.4", so a bug report can be matched to a build.
   Before, only the game's own compatibility value was sent. A backend that
   only knows the legacy registration gets the same one as before.
+
+### Changed
+- `tools/gen_combat_collision.py` reads a christmas map's `.kfclvl` as it is,
+  can check the collision in the repo against it (`--check`), and stops when a
+  level is missing instead of writing a file without it.
 
 ## 0.8.4 (2026-12-24)
 

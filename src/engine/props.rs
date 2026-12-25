@@ -123,6 +123,8 @@ const LEAP: f64 = 1.5;
 
 /// Objects this little inside each other (m) are left alone.
 const TOUCHING: f32 = 0.002;
+/// Further than this (m) into a wall, an object is stuck in it.
+const STUCK: f32 = 0.01;
 /// A snowball let go of this long ago is the server's to bring back, even if
 /// it never came to rest. Native leaves one its player's game still has where
 /// it is, for good; then the sat's stop stays empty.
@@ -600,13 +602,18 @@ struct Entry {
     rattle: Rattle,
     /// It only rattles in a wall in its owner's game: to be taken back.
     jammed: bool,
+    /// The last place where all of it was outside the walls (`clear` is its
+    /// centre's), and a shared object's in the lobby it does not fly in now
+    /// (`Props::set_room`).
+    fits: [f64; 3],
+    other: [f64; 3],
 }
 
 impl Entry {
     fn new(record: Record, owner: Option<SocketAddr>) -> Self {
         let heard = owner.map(|_| Instant::now());
         let place = position(&record);
-        Self { clear: place, rattle: Rattle::at(place, Instant::now()), jammed: false, record, owner, heard, sim: None, home: record, touched: Instant::now(), loose: None, held: false, lay: None, stale: None, was: None, awake_until: None, fresh: 0, broken: false }
+        Self { clear: place, fits: place, other: place, rattle: Rattle::at(place, Instant::now()), jammed: false, record, owner, heard, sim: None, home: record, touched: Instant::now(), loose: None, held: false, lay: None, stale: None, was: None, awake_until: None, fresh: 0, broken: false }
     }
 
     /// Back where it started. Its touch generation stays: clients count
@@ -622,6 +629,34 @@ impl Entry {
         self.awake_until = Some(now + HOME_AWAKE);
         self.touched = now;
         self.fresh = FRESH;
+    }
+
+    /// Where it can have got to in the lobby it does not fly in now (`walls`).
+    fn follow_other(&mut self, walls: &Walls, shape: &Shape) {
+        let at = position(&self.record);
+        if at == self.other {
+            return;
+        }
+        let off = (0..3).map(|k| (at[k] - self.other[k]).powi(2)).sum::<f64>().sqrt();
+        if (off > LEAP || !walls.blocked(self.other.map(|x| x as f32), at.map(|x| x as f32), 0.0)) && self.body().depth(Some(walls), shape) <= STUCK {
+            self.other = at;
+        }
+    }
+
+    /// At rest at `place`; the games are told it jumped there.
+    fn put_at(&mut self, place: [f64; 3], now: Instant) {
+        set_position(&mut self.record, place);
+        let put = field(&self.record, PUT_BIT, 4);
+        set_field(&mut self.record, PUT_BIT, 4, (put + 1) % GENERATIONS);
+        self.rest(now);
+    }
+
+    fn rest(&mut self, now: Instant) {
+        self.sim = None;
+        set_velocity(&mut self.record, [0.0; 3]);
+        set_spin(&mut self.record, [0.0; 3]);
+        set_bit(&mut self.record, ASLEEP, false);
+        self.awake_until = Some(now + HOME_AWAKE);
     }
 
     fn at_home(&self) -> bool {
@@ -663,17 +698,21 @@ impl Entry {
     /// A new owner's from where it is now.
     fn follow_from_here(&mut self, now: Instant) {
         self.clear = position(&self.record);
+        self.fits = self.clear;
         self.rattle = Rattle::at(self.clear, now);
         self.jammed = false;
     }
 
     /// A state its owner sent: where it can really be, and whether it is
     /// jammed (jittering on the spot at speed, in nobody's hand).
-    fn follow(&mut self, walls: Option<&Walls>, now: Instant) {
+    fn follow(&mut self, walls: Option<&Walls>, shape: &Shape, now: Instant) {
         let at = position(&self.record);
         let off = |a: [f64; 3]| (0..3).map(|k| (at[k] - a[k]).powi(2)).sum::<f64>().sqrt();
         if !self.through(walls) || off(self.clear) > LEAP {
             self.clear = at;
+            if self.body().depth(walls, shape) <= STUCK {
+                self.fits = at;
+            }
         }
         if bit(&self.record, HELD) || bit(&self.record, ASLEEP) || off(self.rattle.place) > RATTLE_REACH {
             self.rattle = Rattle::at(at, now);
@@ -698,15 +737,10 @@ impl Entry {
     fn free(&mut self, walls: Option<&Walls>, shape: &Shape, now: Instant) {
         let through = self.through(walls);
         if through {
-            set_position(&mut self.record, self.clear);
-            let put = field(&self.record, PUT_BIT, 4);
-            set_field(&mut self.record, PUT_BIT, 4, (put + 1) % GENERATIONS);
+            self.put_at(self.clear, now);
         }
-        if through || std::mem::take(&mut self.jammed) {
-            self.sim = None;
-            set_velocity(&mut self.record, [0.0; 3]);
-            set_spin(&mut self.record, [0.0; 3]);
-            self.awake_until = Some(now + HOME_AWAKE);
+        if std::mem::take(&mut self.jammed) {
+            self.rest(now);
         }
         if self.sim.is_some() {
             return;
@@ -720,6 +754,10 @@ impl Entry {
             (b.v, b.w) = ([0.0; 3], [0.0; 3]);
         }
         set_position(&mut self.record, b.p.map(f64::from));
+        // Wedged (a branch, a gap narrower than it is): back to where it fitted.
+        if b.depth(walls, shape) > STUCK {
+            self.put_at(self.fits, now);
+        }
     }
 
     /// It broke: still, where it is, until it is put home.
@@ -838,6 +876,28 @@ pub struct Props {
     back: Vec<(u32, u32, u8)>,
     /// The christmas set's: the shared disc, and where it last was.
     lent: Option<(Lent, [f32; 3])>,
+    /// The shared objects fly in the christmas lobby (`set_room`; none: this
+    /// server has only the stock one).
+    room: Option<bool>,
+}
+
+/// What the objects of one [`Props`] bounce off: its own lobby's surfaces, or
+/// for those stock and christmas players share, `shared`.
+#[derive(Clone, Copy)]
+struct Rooms {
+    own: Option<&'static Walls>,
+    shared: Option<&'static Walls>,
+}
+
+impl Rooms {
+    fn of(&self, set: u32, entry: u8) -> Option<&'static Walls> {
+        if is_shared(set, entry) { self.shared } else { self.own }
+    }
+}
+
+/// The same object in the stock and the christmas lobby.
+fn is_shared(set: u32, entry: u8) -> bool {
+    set != FURY_SET || u32::from(entry) == SHARED_ENTRY
 }
 
 /// The christmas lobby's server-side scripts.
@@ -913,7 +973,7 @@ impl Props {
         let sat = sets.iter().filter(|s| s.id == FURY_SET).flat_map(|s| &s.entries).find(|e| entry_of(&e.record) == super::xmas::SAT);
         let rot = sat.map_or([0.0, 0.0, 0.0, 1.0], |e| rotation(&e.record));
         let xmas = xmas.then(|| Xmas { sat: super::xmas::CubeSat::new(now, rot), sat_taken: false, timers: super::xmas::Timers::new(now), events: Vec::new() });
-        let mut p = Self { sets, pilot: None, flight: None, vars: Vec::new(), vars_changed: false, qc: QuarterCourt::default(), qc_holder: None, fury, fury_ctl, xmas, bullets: Vec::new(), back: Vec::new(), knocked: None, lent: None };
+        let mut p = Self { sets, pilot: None, flight: None, vars: Vec::new(), vars_changed: false, qc: QuarterCourt::default(), qc_holder: None, fury, fury_ctl, xmas, bullets: Vec::new(), back: Vec::new(), knocked: None, lent: None, room: None };
         if let Some(e) = p.xmas.is_some().then(|| p.entry_mut(super::xmas::SAT_SNOWBALL)).flatten() {
             e.broken = true;
             p.snowball_vars(super::xmas::SAT_SNOWBALL, true);
@@ -951,6 +1011,63 @@ impl Props {
         if self.xmas.is_some() { Some(super::walls::christmas()) } else { super::walls::solid(super::msg::LEVEL_SOCIAL) }
     }
 
+    fn rooms(&self) -> Rooms {
+        let own = self.walls();
+        Rooms { own, shared: if self.room == Some(true) { Some(super::walls::christmas()) } else { own } }
+    }
+
+    /// Whether everyone here is in the christmas lobby: the objects shared
+    /// with the stock one then fly off the christmas surfaces. One that got
+    /// into something only the other lobby has comes back out of it at the
+    /// change, on the side it went in from.
+    pub fn set_room(&mut self, christmas: bool) {
+        let was = self.room.replace(christmas);
+        if was == Some(christmas) || was.is_none() && !christmas {
+            return;
+        }
+        let (rooms, now) = (self.rooms(), Instant::now());
+        for s in &mut self.sets {
+            let id = s.id;
+            for e in s.entries.iter_mut().filter(|e| is_shared(id, entry_of(&e.record))) {
+                (e.clear, e.fits, e.other) = (e.other, e.other, e.fits);
+                if e.owner.is_some() {
+                    continue; // when it is let go of (`free`)
+                }
+                let n = entry_of(&e.record);
+                let (walls, shape) = (rooms.of(id, n), body::shape(self.xmas.is_some(), id, n));
+                if e.through(walls) || e.body().depth(walls, shape) > STUCK {
+                    e.put_at(e.clear, now);
+                    e.fresh = FRESH;
+                    e.was = None;
+                }
+                (e.clear, e.fits) = (position(&e.record), position(&e.record));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn in_christmas_room(&self) -> bool {
+        self.room == Some(true)
+    }
+
+    /// The shared objects' way through the lobby they do not fly in now, for
+    /// when they do.
+    fn follow_other_room(&mut self) {
+        let Some(christmas) = self.room else { return };
+        let other = if christmas { self.walls() } else { Some(super::walls::christmas()) };
+        let Some(other) = other else { return };
+        let own = self.xmas.is_some();
+        for s in &mut self.sets {
+            let id = s.id;
+            for e in s.entries.iter_mut().filter(|e| is_shared(id, entry_of(&e.record))) {
+                e.follow_other(other, body::shape(own, id, entry_of(&e.record)));
+                if e.owner.is_none() {
+                    (e.clear, e.fits) = (position(&e.record), position(&e.record));
+                }
+            }
+        }
+    }
+
     /// The objects the server took back since the last call (set, entry,
     /// new generation): the next grant counts on from there.
     pub fn take_back(&mut self) -> Vec<(u32, u32, u8)> {
@@ -959,14 +1076,14 @@ impl Props {
 
     /// Take back every object `which` says.
     fn release(&mut self, which: impl Fn(u32, &Entry) -> bool) {
-        let (walls, christmas, fury) = (self.walls(), self.xmas.is_some(), self.fury);
+        let (rooms, christmas, fury) = (self.rooms(), self.xmas.is_some(), self.fury);
         for s in &mut self.sets {
             for e in s.entries.iter_mut().filter(|e| e.owner.is_some()) {
                 if which(s.id, e) {
                     e.release();
                     let n = entry_of(&e.record);
                     if !flown(christmas, fury, s.id, n) {
-                        e.free(walls, body::shape(christmas, s.id, n), Instant::now());
+                        e.free(rooms.of(s.id, n), body::shape(christmas, s.id, n), Instant::now());
                     }
                     tracing::debug!(set = format_args!("{:08x}", s.id), entry = n, at = ?position(&e.record), velocity = ?velocity(&e.record), "lobby object: the server's again");
                     self.back.push((s.id, u32::from(n), generation_of(&e.record)));
@@ -1095,10 +1212,11 @@ impl Props {
         }
         hit.sort_unstable();
         hit.dedup();
-        let walls = self.walls();
+        let rooms = self.rooms();
         for b in hit.into_iter().map(|i| &things[i]).filter(|b| b.ours) {
             let s = &mut self.sets[b.set];
             let e = &mut s.entries[b.entry];
+            let walls = rooms.of(s.id, entry_of(&e.record));
             let mut to = b.to;
             // Not through a wall behind it: the wall has its say next step.
             if walls.is_some_and(|w| w.blocked(b.from, to.p, 0.0)) {
@@ -1136,6 +1254,7 @@ impl Props {
         let (fury, sat) = (self.fury, self.xmas.as_ref().map(|_| super::xmas::SAT));
         struct Thing {
             place: (usize, usize),
+            walls: Option<&'static Walls>,
             b: Body,
             shape: &'static Shape,
             /// 1 / its weight, 0 if the server does not move it.
@@ -1148,6 +1267,7 @@ impl Props {
             /// and `knock` gave what it met its speed.
             loose: bool,
         }
+        let rooms = self.rooms();
         let mut things = Vec::new();
         for (set, s) in self.sets.iter().enumerate() {
             for (entry, e) in s.entries.iter().enumerate().filter(|(_, e)| !e.broken) {
@@ -1159,10 +1279,9 @@ impl Props {
                 }
                 let shape = body::shape(christmas, s.id, n);
                 let light = if e.owner.is_none() && !special(sat) { 1.0 / shape.mass } else { 0.0 };
-                things.push(Thing { place: (set, entry), b, shape, light, stirred: e.lay != Some((b.p, b.q)), pushed: false, ship: special(Some(fury)), loose: e.owner.is_some() && !bit(&e.record, HELD) });
+                things.push(Thing { place: (set, entry), walls: rooms.of(s.id, n), b, shape, light, stirred: e.lay != Some((b.p, b.q)), pushed: false, ship: special(Some(fury)), loose: e.owner.is_some() && !bit(&e.record, HELD) });
             }
         }
-        let walls = self.walls();
         // More than once: one pushed out of the ship may be in the next one.
         for _ in 0..4 {
             let mut any = false;
@@ -1184,7 +1303,7 @@ impl Props {
                     // Room to give way, not further into a wall than it is.
                     let room = |t: &Thing, by: f32| {
                         let to = moved(t, by);
-                        t.light > 0.0 && !walls.is_some_and(|w| w.blocked(t.b.p, to.p, 0.0)) && to.depth(walls, t.shape) <= t.b.depth(walls, t.shape) + 1e-3
+                        t.light > 0.0 && !t.walls.is_some_and(|w| w.blocked(t.b.p, to.p, 0.0)) && to.depth(t.walls, t.shape) <= t.b.depth(t.walls, t.shape) + 1e-3
                     };
                     let share = a.light / all;
                     let share = match (room(a, -deep * share), room(b, deep * (1.0 - share))) {
@@ -1445,7 +1564,7 @@ impl Props {
     /// `from` gave an object up (a granted release): the server's from here
     /// on, under `generation`.
     pub fn on_release(&mut self, from: SocketAddr, set: u32, entry: u32, generation: u8) {
-        let (walls, christmas, fury) = (self.walls(), self.xmas.is_some(), self.fury);
+        let (walls, christmas, fury) = (self.rooms().of(set, entry as u8), self.xmas.is_some(), self.fury);
         if let Some(e) = self.any_mut(set, entry).filter(|e| e.owner == Some(from)) {
             e.release_as(u32::from(generation));
             let n = entry_of(&e.record);
@@ -1557,14 +1676,15 @@ impl Props {
         self.qc_step(now);
         self.sat_step(now);
         self.fly_bullets(now);
-        let walls = self.walls();
+        let (walls, rooms) = (self.walls(), self.rooms());
         // Released objects still moving (the Fury and the cube sat fly their own way).
         let (fury, sat, christmas) = (self.fury, self.xmas.as_ref().map(|_| super::xmas::SAT), self.xmas.is_some());
         for s in &mut self.sets {
             let id = s.id;
             let fury_set = s.id == FURY_SET;
             for e in s.entries.iter_mut().filter(|e| e.owner.is_none() && !(fury_set && (entry_of(&e.record) == fury || Some(entry_of(&e.record)) == sat))) {
-                e.fly(walls, body::shape(christmas, id, entry_of(&e.record)), now);
+                let n = entry_of(&e.record);
+                e.fly(rooms.of(id, n), body::shape(christmas, id, n), now);
             }
         }
         self.respawn_untouched(now);
@@ -1573,6 +1693,7 @@ impl Props {
         self.fly_fury(walls, now);
         self.knock(now);
         self.part(now);
+        self.follow_other_room();
     }
 
     fn fly_fury(&mut self, walls: Option<&Walls>, now: Instant) {
@@ -1665,9 +1786,10 @@ impl Props {
             return;
         }
         let now = Some(Instant::now());
-        let walls = self.walls();
+        let (rooms, christmas) = (self.rooms(), self.xmas.is_some());
         for record in records(d) {
             let entry = entry_of(&record);
+            let walls = rooms.of(id, entry);
             if id == QC_SET && entry == QC_ENTRY {
                 self.qc_track(from, &record, Instant::now());
             }
@@ -1683,7 +1805,7 @@ impl Props {
                         e.follow_from_here(Instant::now());
                     }
                     e.record = record;
-                    e.follow(walls, Instant::now());
+                    e.follow(walls, body::shape(christmas, id, entry), Instant::now());
                     e.owner = Some(from);
                     e.heard = now;
                     e.sim = None;
@@ -2459,7 +2581,7 @@ mod tests {
                 let s = if i % 2 == 0 { 1.0 } else { -1.0 };
                 set_position(&mut e.record, [home[0] + 0.02 * s, home[1] + 0.05 + drift * f64::from(i), home[2]]);
                 set_velocity(&mut e.record, [2.0 * s, 0.0, 0.0]);
-                e.follow(walls, t0 + Duration::from_millis(33) * i);
+                e.follow(walls, body::shape(false, FURY_SET, 0), t0 + Duration::from_millis(33) * i);
             }
             p.expire(Instant::now());
             let e = at(&p, FURY_SET, 0);
@@ -2468,6 +2590,189 @@ mod tests {
         assert!(run(true, 0.0).0, "in a hand");
         assert!(run(false, 0.05).0, "moving on");
         assert_eq!(run(false, 0.0), (false, [0.0; 3], false, false));
+    }
+
+    /// Where a throw from `at` meets a surface only the christmas lobby has:
+    /// the way there, and how far (the stock lobby is open for a metre more).
+    fn christmas_only(at: [f32; 3]) -> Vec<([f32; 3], f32)> {
+        let (stock, xmas) = (super::super::walls::solid(super::super::msg::LEVEL_SOCIAL).unwrap(), super::super::walls::christmas());
+        let mut found = Vec::new();
+        for i in 0..200 {
+            // Evenly around.
+            let y = 1.0 - (i as f32 + 0.5) / 100.0;
+            let (s, c) = (i as f32 * 2.399_963).sin_cos();
+            let d = [c * (1.0 - y * y).sqrt(), y, s * (1.0 - y * y).sqrt()];
+            let to = |w: &Walls| (0..40).find_map(|m| w.first_hit([0, 1, 2].map(|k| at[k] + d[k] * m as f32), d).map(|h| m as f32 + h.0)).unwrap_or(40.0);
+            let (near, far) = (to(xmas), to(stock));
+            if near > 0.5 && far > near + 1.0 {
+                found.push((d, near));
+            }
+        }
+        found
+    }
+
+    /// Everyone in the christmas lobby: the disc shared with the stock one
+    /// comes off the surfaces only that lobby has, and is never left inside
+    /// one. With a stock player there it flies on, as it always did.
+    #[test]
+    fn the_shared_disc_bounces_off_christmas_only_surfaces() {
+        let xmas = super::super::walls::christmas();
+        let home = position(&at(&Props::new(), FURY_SET, 0).record).map(|x| x as f32);
+        let shape = body::shape(false, FURY_SET, 0);
+        let (mut throws, mut frames, mut inside) = (0, 0, 0);
+        for (d, near) in christmas_only(home).into_iter().step_by(3) {
+            throws += 1;
+            for room in [true, false] {
+                let mut p = Props::new();
+                p.set_room(room);
+                let mut r = at(&p, FURY_SET, 0).record;
+                set_bit(&mut r, ASLEEP, false);
+                set_velocity(&mut r, d.map(|x| f64::from(x) * 8.0));
+                p.observe(addr(), &message(&r));
+                let mut now = Instant::now();
+                p.forget(addr());
+                let (mut last, mut crossed) = (body_of(&at(&p, FURY_SET, 0).record).p, false);
+                // Well past the surface, were it not there.
+                for _ in 0..((near + 0.8) / 8.0 / 0.011) as usize {
+                    now += Duration::from_millis(11);
+                    p.step(now);
+                    let b = body_of(&at(&p, FURY_SET, 0).record);
+                    crossed |= xmas.blocked(last, b.p, 0.0);
+                    last = b.p;
+                    if room {
+                        frames += 1;
+                        inside += i32::from(b.depth(Some(xmas), shape) > 0.005);
+                    }
+                }
+                // The other lobby objects may be in the way of either.
+                assert!(!room || !crossed, "through a christmas surface {near} m along {d:?}");
+                if !room && crossed {
+                    // The last stock player leaves: back out of it.
+                    p.set_room(true);
+                    let b = body_of(&at(&p, FURY_SET, 0).record);
+                    assert!(!xmas.blocked(home, b.p, 0.0) || xmas.around(b.p, 0.3).is_empty(), "still behind it: {b:?}");
+                }
+            }
+        }
+        println!("{throws} throws, {inside} of {frames} frames inside");
+        assert!(throws > 10 && inside * 200 < frames, "{throws} throws, {inside} of {frames} frames inside");
+    }
+
+    /// A stock player leaves while the disc lies inside something only the
+    /// christmas lobby has: it comes back out on the side it went in from.
+    /// The stock lobby's own objects stay as they are.
+    #[test]
+    fn a_disc_inside_a_christmas_surface_comes_out_when_only_christmas_players_are_left() {
+        let xmas = super::super::walls::christmas();
+        let shape = body::shape(false, FURY_SET, 0);
+        let home = position(&at(&Props::new(), FURY_SET, 0).record).map(|x| x as f32);
+        let ways = christmas_only(home);
+        assert!(!ways.is_empty());
+        for (d, near) in ways {
+            let mut p = Props::new();
+            p.set_room(false);
+            let others: Vec<Record> = p.sets.iter().filter(|s| s.id == FURY_SET).flat_map(|s| &s.entries).skip(1).map(|e| e.record).collect();
+            for i in 1..=200 {
+                let s = (near + 0.05) * i as f32 / 200.0;
+                let e = p.any_mut(FURY_SET, 0).unwrap();
+                set_position(&mut e.record, [0, 1, 2].map(|k| f64::from(home[k] + d[k] * s)));
+                p.follow_other_room();
+            }
+            assert!(xmas.blocked(home, body_of(&at(&p, FURY_SET, 0).record).p, 0.0));
+            p.set_room(true);
+            let b = body_of(&at(&p, FURY_SET, 0).record);
+            assert!(!xmas.blocked(home, b.p, 0.0), "this side: {b:?}");
+            assert!(b.depth(Some(xmas), shape) <= STUCK, "{} m in: {b:?}", b.depth(Some(xmas), shape));
+            let now: Vec<Record> = p.sets.iter().filter(|s| s.id == FURY_SET).flat_map(|s| &s.entries).skip(1).map(|e| e.record).collect();
+            assert_eq!(others, now);
+        }
+    }
+
+    /// The christmas lobby's own props, thrown at surfaces only it has: off
+    /// them, never through, and at rest outside them.
+    #[test]
+    fn christmas_props_rest_outside_christmas_only_surfaces() {
+        let xmas = super::super::walls::christmas();
+        let mut rested = 0;
+        for n in [13u8, 18, 30, 33, 39] {
+            let shape = body::shape(true, FURY_SET, n);
+            let home = position(&at(&Props::christmas(), FURY_SET, n).record).map(|x| x as f32);
+            for (d, near) in christmas_only(home).into_iter().step_by(4) {
+                let mut p = Props::christmas();
+                let mut r = at(&p, FURY_SET, n).record;
+                set_bit(&mut r, ASLEEP, false);
+                // Slow enough at the surface to stop there.
+                set_position(&mut r, [0, 1, 2].map(|k| f64::from(home[k] + d[k] * (near - 0.45))));
+                set_velocity(&mut r, d.map(|x| f64::from(x) * 0.3));
+                p.observe(addr(), &message(&r));
+                p.forget(addr());
+                let (mut now, mut last) = (Instant::now(), body_of(&r).p);
+                for _ in 0..250 {
+                    now += Duration::from_millis(11);
+                    p.step(now);
+                    let b = body_of(&at(&p, FURY_SET, n).record);
+                    assert!(!xmas.blocked(last, b.p, 0.0), "{n} through a surface: {b:?}");
+                    last = b.p;
+                }
+                let e = at(&p, FURY_SET, n);
+                if e.sim.is_none() {
+                    rested += 1;
+                    let deep = body_of(&e.record).depth(Some(xmas), shape);
+                    assert!(deep < 0.02, "{n} at rest {deep} m inside");
+                }
+            }
+        }
+        println!("{rested} came to rest");
+        assert!(rested > 5, "{rested}");
+    }
+
+    /// Pushed part of the way into any christmas surface in a hand and let go
+    /// of: never left stuck in it.
+    #[test]
+    fn a_christmas_prop_let_go_against_a_decoration_is_not_left_in_it() {
+        let xmas = super::super::walls::christmas();
+        let (mut tried, mut wedged) = (0, 0);
+        for n in [13u8, 30, 39] {
+            let shape = body::shape(true, FURY_SET, n);
+            let home = position(&at(&Props::christmas(), FURY_SET, n).record).map(|x| x as f32);
+            for (d, near) in christmas_only(home) {
+                let mut p = Props::christmas();
+                let mut r = at(&p, FURY_SET, n).record;
+                set_bit(&mut r, ASLEEP, false);
+                set_bit(&mut r, HELD, true);
+                for i in 0..=80 {
+                    let s = (near - 0.01) * i as f32 / 80.0;
+                    set_position(&mut r, [0, 1, 2].map(|k| f64::from(home[k] + d[k] * s)));
+                    p.observe(addr(), &message(&r));
+                }
+                p.on_release(addr(), FURY_SET, u32::from(n), 7);
+                let b = body_of(&at(&p, FURY_SET, n).record);
+                tried += 1;
+                wedged += i32::from(position(&at(&p, FURY_SET, n).record) == at(&p, FURY_SET, n).fits);
+                let deep = b.depth(Some(xmas), shape);
+                assert!(deep <= STUCK && !xmas.blocked(home, b.p, 0.0), "{n} left {deep} m in at {b:?}");
+            }
+        }
+        println!("{tried} let go of, {wedged} back where they last fitted");
+        assert!(tried > 30, "{tried}");
+    }
+
+    /// Every object starts outside the walls of the lobby it is in, the
+    /// shared ones outside both lobbies'.
+    #[test]
+    fn everything_starts_outside_the_walls() {
+        let (stock, xmas) = (super::super::walls::solid(super::super::msg::LEVEL_SOCIAL).unwrap(), super::super::walls::christmas());
+        for (p, christmas) in [(Props::new(), false), (Props::christmas(), true)] {
+            for (id, e) in p.sets.iter().flat_map(|s| s.entries.iter().map(|e| (s.id, e))) {
+                let n = entry_of(&e.record);
+                for (name, w) in [("stock", stock), ("christmas", xmas)] {
+                    if (name == "christmas") == christmas || is_shared(id, n) {
+                        let deep = e.body().depth(Some(w), body::shape(christmas, id, n));
+                        assert!(w.contains(e.body().p) && deep < 0.02, "{id:08x} {n}: {deep} m into the {name} lobby's walls");
+                    }
+                }
+            }
+        }
     }
 
     /// Pushed through a wall by a hand and let go: back on the side it came
