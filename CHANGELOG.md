@@ -3,6 +3,14 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## Unreleased
+
+### Added
+- Game servers tell an Atlas (nakama) backend which version they run, for
+  example "EchoRustServer 0.8.4", so a bug report can be matched to a build.
+  Before, only the game's own compatibility value was sent. A backend that
+  only knows the legacy registration gets the same one as before.
+
 ## 0.8.4 (2026-12-24)
 
 ### Fixed

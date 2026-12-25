@@ -230,13 +230,17 @@ fn frame_ticks() -> watch::Receiver<u64> {
         .subscribe()
 }
 
+/// What a game server tells the backend it runs. The website shows the number
+/// from it, and the whole text when hovered.
+pub const SERVER_VERSION: &str = concat!("EchoRustServer ", env!("CARGO_PKG_VERSION"));
+
 fn registration(idx: u32, port: u16) -> WsMsg {
     let reg = env(Em::GameServerRegistration(pb::GameServerRegistrationMessage {
         server_id: u64::from(idx) << 16 | u64::from(port),
         internal_ip_address: "127.0.0.1".into(),
         port: u32::from(port),
         time_step_usecs: 1_000_000 / 120,
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: SERVER_VERSION.into(),
         installed_levels: filter::installed_levels(),
         ..Default::default()
     }));

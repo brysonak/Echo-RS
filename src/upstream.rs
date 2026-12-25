@@ -572,13 +572,21 @@ fn one_byte(symbol: u64) -> Vec<u8> {
     er_message(symbol, w)
 }
 
+/// Whether a registration has something the legacy message cannot carry.
+fn needs_protobuf(reg: &pb::GameServerRegistrationMessage) -> bool {
+    !reg.version.is_empty() || !reg.installed_levels.is_empty()
+}
+
 /// The registration as nakama's protobuf frame, for a ServerDB socket known to
-/// be nakama and a server with a map list to send. The legacy registration has
-/// no field for the levels a server hosts, so without this nakama would offer
-/// it matches on maps it refuses. The other fields are the ones nakama reads
-/// from the legacy registration, so it registers the server the same way.
+/// be nakama. The legacy registration has no field for the server's version,
+/// which nakama puts in the match label (`broadcaster.native_version`), nor for
+/// the levels it hosts, without which nakama would offer it matches on maps it
+/// refuses. The other fields are the ones nakama reads from the legacy
+/// registration, so it registers the server the same way. `login_session_id`
+/// stays empty: with one, nakama takes the server for a nEVR one and holds the
+/// version to nEVR's minimum.
 fn nakama_registration(up: &Upstreams, reg: &pb::GameServerRegistrationMessage, internal: Ipv4Addr) -> Option<Vec<u8>> {
-    if reg.installed_levels.is_empty() || !up.backend_nakama.load(Ordering::Relaxed) {
+    if !needs_protobuf(reg) || !up.backend_nakama.load(Ordering::Relaxed) {
         return None;
     }
     let env = env_msg(Em::GameServerRegistration(pb::GameServerRegistrationMessage {
@@ -587,6 +595,7 @@ fn nakama_registration(up: &Upstreams, reg: &pb::GameServerRegistrationMessage, 
         port: reg.port,
         region: up.region,
         version_lock: VERSION_LOCK,
+        version: reg.version.clone(),
         installed_levels: reg.installed_levels.clone(),
         ..Default::default()
     }));
@@ -742,8 +751,8 @@ async fn bridge_echorelay(up: &Upstreams, idx: u32, mut local: WebSocket, url: &
     let mut nakama = false;
     let mut registering = false;
     let mut registered = false;
-    // This registration went out without the server's map list.
-    let mut levels_unsent = false;
+    // This registration went out without the server's version and map list.
+    let mut details_unsent = false;
     let unanswered = tokio::time::sleep(REG_RETRY);
     tokio::pin!(unanswered);
     let (mut rtx, mut rrx) = remote.split();
@@ -797,9 +806,10 @@ async fn bridge_echorelay(up: &Upstreams, idx: u32, mut local: WebSocket, url: &
                 }
                 if let Some(Em::GameServerRegistration(reg)) = &env.message {
                     registering = true;
-                    // Before the backend has shown it is nakama, the map list
-                    // cannot go with the registration (see `nakama_registration`).
-                    levels_unsent = !reg.installed_levels.is_empty() && !up.backend_nakama.load(Ordering::Relaxed);
+                    // Before the backend has shown it is nakama, the version and
+                    // map list cannot go with the registration (see
+                    // `nakama_registration`).
+                    details_unsent = needs_protobuf(reg) && !up.backend_nakama.load(Ordering::Relaxed);
                 }
                 if let Some(out) = to_echorelay(up, idx, &env) {
                     rtx.send(TMsg::Binary(out)).await?;
@@ -849,10 +859,10 @@ async fn bridge_echorelay(up: &Upstreams, idx: u32, mut local: WebSocket, url: &
                                             registered = true;
                                             up.gate.registered(idx);
                                             info!(instance = idx, server_id = ok.server_id, external_ip = %ok.external_ip_address, "registered with nakama");
-                                            if levels_unsent {
+                                            if details_unsent {
                                                 // Now known to be nakama: register again, this
-                                                // time with the maps this server hosts.
-                                                info!(instance = idx, "registering again so nakama gets this server's map list");
+                                                // time with its version and the maps it hosts.
+                                                info!(instance = idx, "registering again so nakama gets this server's version and map list");
                                                 return Ok(());
                                             }
                                         }
@@ -1344,9 +1354,6 @@ mod tests {
         assert!(is_serverdb("ws://h:80/serverdb?x=1") && !is_serverdb("ws://h:7350/ws/nevr?token=t"));
     }
 
-    /// With a map list and a ServerDB socket known to be nakama, the
-    /// registration goes as nakama's protobuf frame carrying the levels;
-    /// otherwise as the legacy registration.
     #[tokio::test]
     async fn each_instance_announces_its_own_public_address_as_ipv4() {
         let addrs = vec!["localhost:41234".to_string(), "1.2.3.4:5000".to_string()];
@@ -1356,34 +1363,50 @@ mod tests {
         assert!(!up.instance_url(2, "ws://h:80/serverdb").await.contains("serveraddr"));
     }
 
+    /// With a version or a map list and a ServerDB socket known to be nakama,
+    /// the registration goes as nakama's protobuf frame carrying them;
+    /// otherwise as the legacy registration.
     #[test]
-    fn map_list_goes_in_the_protobuf_registration() {
+    fn version_and_map_list_go_in_the_protobuf_registration() {
         let up = Upstreams::new(Backend::EchoRelay { url: "ws://h:80/serverdb".into() }, Ipv4Addr::new(192, 168, 1, 5), "default", None, Vec::new());
         let levels = vec![sns::symbol("mpl_arena_a"), sns::symbol("mpl_combat_fission")];
-        let reg = |installed_levels: Vec<u64>| {
+        let version = crate::engine::SERVER_VERSION;
+        assert_eq!(version, format!("EchoRustServer {}", env!("CARGO_PKG_VERSION")));
+        let reg = |version: &str, installed_levels: Vec<u64>| {
             env_msg(Em::GameServerRegistration(pb::GameServerRegistrationMessage {
                 server_id: 7,
                 internal_ip_address: "127.0.0.1".into(),
                 port: 6792,
+                version: version.into(),
                 installed_levels,
                 ..Default::default()
             }))
         };
         let legacy = |b: &[u8]| sns::split(b).unwrap()[0].0 == sym::ER_REGISTRATION_REQUEST;
 
-        // Not yet known to be nakama: legacy, whatever the list.
-        assert!(legacy(&to_echorelay(&up, 0, &reg(levels.clone())).unwrap()));
+        // Not yet known to be nakama (or EchoRelay, which never is): legacy.
+        assert!(legacy(&to_echorelay(&up, 0, &reg(version, levels.clone())).unwrap()));
+        assert!(legacy(&to_echorelay(&up, 0, &reg(version, Vec::new())).unwrap()));
         up.backend_nakama.store(true, Ordering::Relaxed);
-        // No list (no map excluded): still legacy.
-        assert!(legacy(&to_echorelay(&up, 0, &reg(Vec::new())).unwrap()));
+        // Nothing the legacy registration lacks: still legacy.
+        assert!(legacy(&to_echorelay(&up, 0, &reg("", Vec::new())).unwrap()));
 
-        let out = to_echorelay(&up, 0, &reg(levels.clone())).unwrap();
-        let msgs = sns::split(&out).unwrap();
-        assert_eq!(msgs[0].0, PROTOBUF_FRAME);
-        let Some(Em::GameServerRegistration(r)) = pb::Envelope::decode(msgs[0].1).unwrap().message else { panic!("not a registration") };
-        assert_eq!(r.installed_levels, levels);
-        assert_eq!((r.server_id, r.port, r.internal_ip_address.as_str()), (7, 6792, "192.168.1.5"));
-        assert_eq!((r.region, r.version_lock), (sns::symbol("default"), VERSION_LOCK));
+        // The version goes with or without a map list.
+        for levels in [levels.clone(), Vec::new()] {
+            let out = to_echorelay(&up, 0, &reg(version, levels.clone())).unwrap();
+            let msgs = sns::split(&out).unwrap();
+            assert_eq!(msgs[0].0, PROTOBUF_FRAME);
+            let Some(Em::GameServerRegistration(r)) = pb::Envelope::decode(msgs[0].1).unwrap().message else { panic!("not a registration") };
+            assert_eq!(r.version, version);
+            assert_eq!(r.installed_levels, levels);
+            assert_eq!((r.server_id, r.port, r.internal_ip_address.as_str()), (7, 6792, "192.168.1.5"));
+            assert_eq!((r.region, r.version_lock), (sns::symbol("default"), VERSION_LOCK));
+            assert_eq!(r.login_session_id, "");
+        }
+
+        // nakama's field 8 is `string version`: key 0x42, length, text.
+        let body = pb::GameServerRegistrationMessage { version: "EchoRustServer 0.8.4".into(), ..Default::default() }.encode_to_vec();
+        assert_eq!(body, [&[0x42, 20][..], b"EchoRustServer 0.8.4"].concat());
 
         // nakama's field 9 is `repeated fixed64`, packed: key 0x4a, then the
         // byte length and the little-endian words.
